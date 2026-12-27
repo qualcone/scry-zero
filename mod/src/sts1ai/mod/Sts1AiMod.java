@@ -4,6 +4,8 @@ import basemod.BaseMod;
 import basemod.ModLabel;
 import basemod.ModLabeledButton;
 import basemod.ModPanel;
+import basemod.TopPanelItem;
+import com.megacrit.cardcrawl.helpers.Hitbox;
 import basemod.interfaces.PostInitializeSubscriber;
 import basemod.interfaces.PostRenderSubscriber;
 import basemod.interfaces.PostUpdateSubscriber;
@@ -25,6 +27,7 @@ import com.megacrit.cardcrawl.helpers.input.InputHelper;
 import com.evacipated.cardcrawl.modthespire.lib.SpireInitializer;
 
 import javax.swing.JFileChooser;
+import javax.swing.JFrame;
 import javax.swing.SwingUtilities;
 import javax.swing.UIManager;
 import javax.swing.filechooser.FileNameExtensionFilter;
@@ -52,7 +55,12 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
     private static final int[] K_PRESETS = {1, 2, 4, 8, 16};
     private static final int[] G_PRESETS = {1, 3, 5, 10, 0}; // 0 = infinite
     private static final String MOD_ID = "sts1ai_live";
-    private static final String MOD_VERSION = "0.2.1";
+    private static final String MOD_VERSION = "0.3.5";
+
+    private static Field fMiddleWidth;
+    private static Field fBtnW;
+    private static Field fBtnHb;
+    private static Field fHbWidth;
 
     private ModSettings settings;
     private ModPanel panel;
@@ -64,7 +72,12 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
     private ModLabel ckptLabel;
     private ModLabel clientLabel;
     private ModLabel statusLabel;
+    private ModLabel ascentLabel;
+    private ModLabeledButton ascentMinusBtn;
+    private ModLabeledButton ascentPlusBtn;
+    private ModLabeledButton sprintBtn;
     private ModLabel messageLabel;
+    private ModLabel hintLabel;
     private ModLabel footerLabel;
     private ModLabeledButton minusBtn;
     private ModLabeledButton plusBtn;
@@ -96,6 +109,37 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
     private int lastWidth = -1;
     private int lastHeight = -1;
     private boolean wasPanelUp = false;
+    private boolean darkenedMainMenu = false;
+    private boolean panelRenderLogged = false;
+    private float statusMaxWidthV = 800.0f;
+
+    /** Best-effort file log for diagnosing hotkey / panel-open problems from the real game. */
+    private static void logFile(String msg) {
+        try {
+            String base = System.getenv("LOCALAPPDATA");
+            if (base == null || base.isEmpty()) base = System.getProperty("java.io.tmpdir");
+            File dir = new File(base, "ModTheSpire");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            File f = new File(dir, "sts1ai_mod.log");
+            if (f.length() > 400_000L) //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss").format(new java.util.Date());
+            String line = ts + " " + msg + "\n";
+            java.nio.file.Files.write(f.toPath(), line.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean inMainMenu() {
+        try {
+            return CardCrawlGame.mainMenuScreen != null
+                    && "MAIN_MENU".equals(String.valueOf(CardCrawlGame.mainMenuScreen.screen));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
 
     // Cached reflection for ModTheSpire's ModsScreen (in corepatches.jar)
     private static boolean modsReflectTried = false;
@@ -114,16 +158,19 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
 
     @Override
     public void receivePostInitialize() {
+        logFile("[init] receivePostInitialize v" + MOD_VERSION);
         settings = ModSettings.load();
         boolean changed = false;
-        if (!settings.hasKey("k_at")) { settings.putInt("k_at", 8); changed = true; }
+        if (!settings.hasKey("k_at")) { settings.putInt("k_at", 1); changed = true; }
         if (!settings.hasKey("games")) { settings.putInt("games", 0); changed = true; }
+        if (!settings.hasKey("asc")) { settings.putInt("asc", 20); changed = true; }
+        if (!settings.hasKey("climb_to")) { settings.putInt("climb_to", -1); changed = true; }
         if (!settings.hasKey("paused")) { settings.putBool("paused", false); changed = true; }
         if (changed) settings.save();
 
         panel = new ModPanel();
 
-        titleLabel = new ModLabel("STS1AI Live Assistant - Settings", 0.0f, 0.0f, panel, l -> { });
+        titleLabel = new ModLabel("ScryZero - Settings", 0.0f, 0.0f, panel, l -> { });
         panel.addUIElement(titleLabel);
         modeLabel = new ModLabel("", 0.0f, 0.0f, panel, l -> { });
         panel.addUIElement(modeLabel);
@@ -139,7 +186,7 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         plusBtn = new ModLabeledButton(" + ", 0.0f, 0.0f, panel, btn -> setK(currentK() + 1));
         panel.addUIElement(plusBtn);
 
-        info1Label = new ModLabel("k@N: 1 greedy + N-1 same-seed routes; replay a winner (k@1 = greedy).",
+        info1Label = new ModLabel("k@N: 1 greedy + N-1 routes, stop on 1st win. k@1 = greedy.",
                 0.0f, 0.0f, panel, l -> { });
         panel.addUIElement(info1Label);
 
@@ -157,7 +204,16 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         gPlusBtn = new ModLabeledButton(" + ", 0.0f, 0.0f, panel, btn -> stepGames(1));
         panel.addUIElement(gPlusBtn);
 
-        relayLabel = new ModLabel("Relay: CommunicationMod -> sts1ai.live.record.py (port 8765)",
+        ascentLabel = new ModLabel("Asc:", 0.0f, 0.0f, panel, l -> { });
+        panel.addUIElement(ascentLabel);
+        ascentMinusBtn = new ModLabeledButton(" - ", 0.0f, 0.0f, panel, btn -> setAscent(currentAscent() - 1));
+        panel.addUIElement(ascentMinusBtn);
+        ascentPlusBtn = new ModLabeledButton(" + ", 0.0f, 0.0f, panel, btn -> setAscent(currentAscent() + 1));
+        panel.addUIElement(ascentPlusBtn);
+        sprintBtn = new ModLabeledButton("Sprint: OFF", 0.0f, 0.0f, panel, btn -> toggleSprint());
+        panel.addUIElement(sprintBtn);
+
+        relayLabel = new ModLabel("Relay: CommunicationMod (port 8765)",
                 0.0f, 0.0f, panel, l -> { });
         panel.addUIElement(relayLabel);
 
@@ -179,7 +235,12 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         messageLabel = new ModLabel("", 0.0f, 0.0f, panel, l -> { });
         panel.addUIElement(messageLabel);
 
-        footerLabel = new ModLabel("Open: Mods icon/Config or F8. Needs Python 3.12 + torch/numpy/pyyaml (weights not included).",
+        hintLabel = new ModLabel("Start auto-plans k@N then starts the run - do NOT click Play manually while planning.",
+                0.0f, 0.0f, panel, l -> { });
+        hintLabel.color = new Color(0.82f, 0.85f, 0.88f, 1.0f);
+        panel.addUIElement(hintLabel);
+
+        footerLabel = new ModLabel("Open/Close: F8 or F7 (or top-bar icon)   |   Python 3.12 + torch, numpy, pyyaml",
                 0.0f, 0.0f, panel, l -> { });
         panel.addUIElement(footerLabel);
 
@@ -193,9 +254,24 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         }
         if (badge != null) {
             BaseMod.registerModBadge(badge, "STS1AI Live Assistant", "sts1ai",
-                    "k@N live assistant panel. Select this mod and click Config, or click its icon.",
+                    "k@N live assistant panel. Open with F8/F7 or this icon.",
                     panel);
+            // Clickable icon in the in-run top bar (relic row) so the panel can be opened mid-run too.
+            try {
+                Texture topTex = new Texture("sts1ai_mod/img/badge.png");
+                TopPanelItem item = new TopPanelItem(topTex, "sts1ai_panel_open") {
+                    @Override
+                    protected void onClick() {
+                        logFile("[topitem] click panelUp=" + (panel != null && panel.isUp));
+                        if (panel != null && panel.isUp) closePanel(); else openPanel();
+                    }
+                };
+                BaseMod.addTopPanelItem(item);
+            } catch (Throwable t) {
+                logFile("[topitem] register FAIL " + t);
+            }
         }
+        logFile("[init] ready v" + MOD_VERSION + " panel=" + (panel != null) + " badge=" + (badge != null));
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             Process p = client;
@@ -210,7 +286,7 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
     }
 
     private int currentK() {
-        return settings.getInt("k_at", 8);
+        return settings.getInt("k_at", 1);
     }
 
     private static int clampK(int k) {
@@ -243,6 +319,47 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         setGames(ng);
     }
 
+    private int currentAscent() {
+        return Math.max(0, Math.min(20, settings.getInt("asc", 20)));
+    }
+
+    private boolean isSprint() {
+        return settings.getInt("climb_to", -1) >= 0;
+    }
+
+    private void setAscent(int a) {
+        int ca = Math.max(0, Math.min(20, a));
+        settings = ModSettings.load();
+        settings.putInt("asc", ca);
+        settings.save();
+        message(isSprint()
+                ? "Sprint start: A" + ca + " -> A20 (+1 per win, retry on loss)"
+                : "Ascension set to A" + ca + " (applies on next Start)");
+        refreshLabels();
+    }
+
+    /** Toggle sprint mode: auto-climb from current Ascension up to beating A20. */
+    private void toggleSprint() {
+        settings = ModSettings.load();
+        boolean on = settings.getInt("climb_to", -1) >= 0;
+        if (!on) {
+            int a = Math.max(0, Math.min(20, settings.getInt("asc", 20)));
+            settings.putInt("pre_sprint_asc", a);
+            if (a >= 20) a = 0; // enabler at A20: sprint starts over from A0
+            settings.putInt("asc", a);
+            settings.putInt("climb_to", 20);
+            settings.save();
+            message("Sprint ON: A" + a + " -> A20, +1 per win, retry on loss, stops when A20 beaten");
+        } else {
+            int restore = Math.max(0, Math.min(20, settings.getInt("pre_sprint_asc", 20)));
+            settings.putInt("asc", restore);
+            settings.putInt("climb_to", -1);
+            settings.save();
+            message("Sprint OFF: fixed Ascension A" + currentAscent());
+        }
+        refreshLabels();
+    }
+
     private void togglePause() {
         settings = ModSettings.load();
         boolean p = !settings.getBool("paused", false);
@@ -266,10 +383,14 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
             frames = 0;
             ModSettings disk = ModSettings.load();
             boolean dirty = false;
-            int oldK = settings.getInt("k_at", 8), newK = disk.getInt("k_at", oldK);
+            int oldK = settings.getInt("k_at", 1), newK = disk.getInt("k_at", oldK);
             if (newK != oldK) { settings.putInt("k_at", newK); dirty = true; }
             int oldG = settings.getInt("games", 0), newG = disk.getInt("games", oldG);
             if (newG != oldG) { settings.putInt("games", newG); dirty = true; }
+            int oldA = settings.getInt("asc", 20), newA = disk.getInt("asc", oldA);
+            if (newA != oldA) { settings.putInt("asc", newA); dirty = true; }
+            int oldCT = settings.getInt("climb_to", -1), newCT = disk.getInt("climb_to", oldCT);
+            if (newCT != oldCT) { settings.putInt("climb_to", newCT); dirty = true; }
             boolean oldP = settings.getBool("paused", false), newP = disk.getBool("paused", oldP);
             if (newP != oldP) { settings.putBool("paused", newP); dirty = true; }
             String oldC = settings.getString("ckpt", ""), newC = disk.getString("ckpt", oldC);
@@ -285,16 +406,48 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
 
     @Override
     public void receivePreUpdate() {
-        if (panel == null || BaseMod.modSettingsUp) return;
-        if (CardCrawlGame.mainMenuScreen == null || CardCrawlGame.mainMenuScreen.screen == null) return;
-        if (EarlyAccessPopupUp()) return;
+        if (panel == null) return;
+        if (CardCrawlGame.mainMenuScreen == null) return;
 
-        if (Gdx.input.isKeyJustPressed(Input.Keys.F8)) {
+        // F8 = primary hotkey, F7 = backup (some laptop F8 keys need Fn / send a media key).
+        // Must be checked before the modSettingsUp guard so the same key can also close the panel.
+        if (Gdx.input.isKeyJustPressed(Input.Keys.F8) || Gdx.input.isKeyJustPressed(Input.Keys.F7)) {
+            logFile("[hotkey] F7/F8; screen=" + CardCrawlGame.mainMenuScreen.screen
+                    + " panelUp=" + panel.isUp + " modSettingsUp=" + BaseMod.modSettingsUp);
+            if (panel.isUp) {
+                closePanel();
+                return;
+            }
+            if (BaseMod.modSettingsUp || EarlyAccessPopupUp()) return;
             openPanel();
             return;
         }
 
+        // BaseMod only updates/renders registered ModBadges while the vanilla Mods-list
+        // screen is active. We can open our panel from any screen (F8/F7/top-bar icon),
+        // so drive the panel's widgets ourselves here.
+        if (panel.isUp) {
+            if (!BaseMod.modSettingsUp) {
+                closePanel();
+                return;
+            }
+            try {
+                panel.update();
+            } catch (Throwable t) {
+                logFile("[update] FAIL " + t);
+            }
+            if (!panel.isUp) {
+                // ModPanel.update() closed itself (Esc / modSettingsUp cleared).
+                darkenedMainMenu = false;
+            }
+            return;
+        }
+
+        if (BaseMod.modSettingsUp) return;
+        if (EarlyAccessPopupUp()) return;
+
         if (!InputHelper.justClickedLeft) return;
+        if (CardCrawlGame.mainMenuScreen.screen == null) return;
         if (CardCrawlGame.mainMenuScreen.screen != getModsListEnum()) return;
 
         ensureModsReflection();
@@ -315,6 +468,7 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
             float my = InputHelper.mY;
             if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) {
                 InputHelper.justClickedLeft = false;
+                logFile("[badge-click] open panel");
                 openPanel();
             }
         } catch (Throwable ignored) {
@@ -331,20 +485,57 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
 
     private void openPanel() {
         if (panel == null || panel.isUp) return;
-        layoutPanel();
-        panel.oldInputProcessor = Gdx.input.getInputProcessor();
-        BaseMod.modSettingsUp = true;
-        panel.isUp = true;
-        panel.onCreate();
-        if (CardCrawlGame.mainMenuScreen.screen != getModsListEnum()) {
-            CardCrawlGame.mainMenuScreen.darken();
-            CardCrawlGame.mainMenuScreen.hideMenuButtons();
-            CardCrawlGame.cancelButton.show("Close");
-        }
         try {
-            CardCrawlGame.sound.playA("UI_CLICK_1", -0.1f);
+            layoutPanel();
+            panel.oldInputProcessor = Gdx.input.getInputProcessor();
+            BaseMod.modSettingsUp = true;
+            panel.isUp = true;
+            panel.onCreate();
+            if (inMainMenu()) {
+                CardCrawlGame.mainMenuScreen.darken();
+                CardCrawlGame.mainMenuScreen.hideMenuButtons();
+                if (CardCrawlGame.cancelButton != null) CardCrawlGame.cancelButton.show("Close");
+                darkenedMainMenu = true;
+            }
+            try {
+                CardCrawlGame.sound.playA("UI_CLICK_1", -0.1f);
+            } catch (Throwable ignored) {
+            }
+            panelRenderLogged = false;
+            logFile("[open] ok screen=" + CardCrawlGame.mainMenuScreen.screen);
+        } catch (Throwable t) {
+            logFile("[open] FAIL " + t);
+            panel.isUp = false;
+            BaseMod.modSettingsUp = false;
+        }
+    }
+
+    /** Close our panel from any screen (hotkey toggle / auto-start). */
+    private void closePanel() {
+        if (panel == null || !panel.isUp) return;
+        panel.isUp = false;
+        BaseMod.modSettingsUp = false;
+        try {
+            if (panel.oldInputProcessor != null) Gdx.input.setInputProcessor(panel.oldInputProcessor);
         } catch (Throwable ignored) {
         }
+        try {
+            if (darkenedMainMenu && CardCrawlGame.cancelButton != null) CardCrawlGame.cancelButton.hideInstantly();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (darkenedMainMenu && CardCrawlGame.mainMenuScreen != null) CardCrawlGame.mainMenuScreen.lighten();
+        } catch (Throwable ignored) {
+        }
+        darkenedMainMenu = false;
+        try {
+            if (CardCrawlGame.mainMenuScreen != null && inMainMenu()) {
+                // BaseMod panels always live on the main menu; keep the screen enum consistent.
+                CardCrawlGame.mainMenuScreen.screen = com.megacrit.cardcrawl.screens.mainMenu.MainMenuScreen.CurScreen.MAIN_MENU;
+            }
+        } catch (Throwable ignored) {
+        }
+        logFile("[close] screen=" + (CardCrawlGame.mainMenuScreen == null ? "null" : CardCrawlGame.mainMenuScreen.screen));
     }
 
     private static Object getModsListEnum() {
@@ -393,47 +584,196 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         return ourModIndex;
     }
 
+    /** Virtual width (unscaled coordinate units) of a ModLabeledButton. */
+    private static float btnWidthV(ModLabeledButton b) {
+        try {
+            ensureBtnReflect();
+            float w = fBtnW.getFloat(b);
+            float s = Settings.scale > 0.0001f ? Settings.scale : 1.0f;
+            return w / s;
+        } catch (Throwable ignored) {
+            return 200.0f;
+        }
+    }
+
+    private static void ensureBtnReflect() throws Exception {
+        if (fMiddleWidth != null) return;
+        fMiddleWidth = ModLabeledButton.class.getDeclaredField("middle_width");
+        fMiddleWidth.setAccessible(true);
+        fBtnW = ModLabeledButton.class.getDeclaredField("w");
+        fBtnW.setAccessible(true);
+        fBtnHb = ModLabeledButton.class.getDeclaredField("hb");
+        fBtnHb.setAccessible(true);
+        fHbWidth = Hitbox.class.getDeclaredField("width");
+        fHbWidth.setAccessible(true);
+    }
+
+    /**
+     * BaseMod computes ModLabeledButton middle_width/w/hb.width once in its constructor from the
+     * initial label. Changing btn.label afterwards leaves a narrow button with overflowing text.
+     * Recompute the exact same formula as the constructor and expand the hitbox too.
+     */
+    private static void refreshButtonWidth(ModLabeledButton b, String label) {
+        if (b == null) return;
+        try {
+            ensureBtnReflect();
+            float s = Settings.scale;
+            float tw = FontHelper.getSmartWidth(FontHelper.buttonLabelFont, label, 9999.0f, 0.0f);
+            float newMiddle = Math.max(tw, 18.0f * s);
+            // Exact constructor formula (ButtonLeft=35px, ButtonRight=35px): absolute recompute, no delta drift.
+            float newW = 70.0f * s + newMiddle;
+            fMiddleWidth.setFloat(b, newMiddle);
+            fBtnW.setFloat(b, newW);
+            Object hb = fBtnHb.get(b);
+            if (hb != null) {
+                fHbWidth.setFloat(hb, newW - 2.0f * s);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void setButtonLabel(ModLabeledButton b, String text) {
+        if (b == null) return;
+        String nt = text == null ? "" : text;
+        if (!nt.equals(b.label)) {
+            b.label = nt;
+        }
+        // Always recompute width from current label & current font scale so resolution changes also fit.
+        refreshButtonWidth(b, nt);
+    }
+
+    private static float labelWidthV(String text) {
+        if (text == null || text.isEmpty()) return 0.0f;
+        float s = Settings.scale > 0.0001f ? Settings.scale : 1.0f;
+        try {
+            return FontHelper.getSmartWidth(FontHelper.buttonLabelFont, text, 9999.0f, 0.0f) / s;
+        } catch (Throwable ignored) {
+            return text.length() * 16.5f;
+        }
+    }
+
+    /** Truncate with ellipsis so rendered pixel width never exceeds maxWidthV (unscaled units). */
+    private static String fitText(String text, float maxWidthV) {
+        if (text == null || text.isEmpty()) return "";
+        if (maxWidthV <= 10.0f) return "";
+        if (labelWidthV(text) <= maxWidthV) return text;
+        String suffix = "...";
+        float budget = Math.max(1.0f, maxWidthV - labelWidthV(suffix));
+        // Binary search max prefix length that fits budget.
+        int lo = 0, hi = text.length();
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >>> 1;
+            if (labelWidthV(text.substring(0, mid)) <= budget) lo = mid;
+            else hi = mid - 1;
+        }
+        return text.substring(0, lo) + suffix;
+    }
+
     private void layoutPanel() {
+        if (panel == null || titleLabel == null) return;
         float s = Settings.scale;
         if (s <= 0.0001f) s = 1.0f;
         lastScale = Settings.scale;
         lastWidth = Settings.WIDTH;
         lastHeight = Settings.HEIGHT;
 
-        float bottomV = (Settings.OPTION_Y - 376.0f) / s;
+        // Verified against ModPanel.renderBg + libGDX SpriteBatch 16-arg draw:
+        // panel drawn pixels bottom = OPTION_Y - 376*scale, top = bottom + 752*scale.
+        // ModLabel/ModLabeledButton set() multiply input coords by scale, so convert to virtual units.
+        float bottomV = Settings.OPTION_Y / s - 376.0f;
         float topV = bottomV + 752.0f;
-        float x = 385.0f;
+        float left = 350.0f;
+        float rightLimit = 1540.0f; // panel virtual x spans [278, 1642]; inner dark right ~1600
+        float maxW = rightLimit - left;
 
-        titleLabel.set(x, topV - 122.0f);
-        modeLabel.set(x, topV - 172.0f);
+        // Keep every button's graphic width & hitbox in sync with current label and font scale.
+        for (int i = 0; i < kButtons.size(); i++) refreshButtonWidth(kButtons.get(i), kButtons.get(i).label);
+        refreshButtonWidth(minusBtn, minusBtn.label);
+        refreshButtonWidth(plusBtn, plusBtn.label);
+        for (int i = 0; i < gButtons.size(); i++) refreshButtonWidth(gButtons.get(i), gButtons.get(i).label);
+        refreshButtonWidth(gMinusBtn, gMinusBtn.label);
+        refreshButtonWidth(gPlusBtn, gPlusBtn.label);
+        refreshButtonWidth(ascentMinusBtn, ascentMinusBtn.label);
+        refreshButtonWidth(ascentPlusBtn, ascentPlusBtn.label);
+        refreshButtonWidth(sprintBtn, sprintBtn.label);
+        refreshButtonWidth(clientBtn, clientBtn.label);
+        refreshButtonWidth(pauseBtn, pauseBtn.label);
+        refreshButtonWidth(modelBtn, modelBtn.label);
 
-        float kBtnY = topV - 256.0f;
+        titleLabel.color = Settings.GOLD_COLOR;
+        titleLabel.text = fitText(titleLabel.text, maxW);
+        titleLabel.set(left, topV - 58.0f);
+
+        modeLabel.text = fitText(modeText(), maxW);
+        modeLabel.set(left, topV - 96.0f);
+
+        float kBtnY = topV - 190.0f;
+        float kx = left;
         for (int i = 0; i < kButtons.size(); i++) {
-            kButtons.get(i).set(x + i * 138.0f, kBtnY);
+            ModLabeledButton b = kButtons.get(i);
+            b.set(kx, kBtnY);
+            kx += btnWidthV(b) + 20.0f;
         }
-        minusBtn.set(x + 5 * 138.0f + 15.0f, kBtnY);
-        plusBtn.set(x + 5 * 138.0f + 130.0f, kBtnY);
+        float kmX = kx + 10.0f;
+        minusBtn.set(kmX, kBtnY);
+        plusBtn.set(kmX + btnWidthV(minusBtn) + 18.0f, kBtnY);
 
-        info1Label.set(x, topV - 296.0f);
+        info1Label.text = fitText("k@N: 1 greedy + N-1 routes, stop on 1st win. k@1 = greedy.", maxW);
+        info1Label.set(left, topV - 226.0f);
 
-        float gBtnY = topV - 395.0f;
-        gamesLabel.set(x, gBtnY + 24.0f);
+        float gBtnY = topV - 314.0f;
+        gamesLabel.text = fitText(gamesText(), 185.0f);
+        gamesLabel.set(left, gBtnY + 22.0f);
+        float gx = Math.max(left + 190.0f, left + labelWidthV(gamesLabel.text) + 28.0f);
         for (int i = 0; i < gButtons.size(); i++) {
-            gButtons.get(i).set(x + 175.0f + i * 110.0f, gBtnY);
+            ModLabeledButton b = gButtons.get(i);
+            b.set(gx, gBtnY);
+            gx += btnWidthV(b) + 20.0f;
         }
-        gMinusBtn.set(x + 745.0f, gBtnY);
-        gPlusBtn.set(x + 860.0f, gBtnY);
+        float gmX = gx + 8.0f;
+        gMinusBtn.set(gmX, gBtnY);
+        gPlusBtn.set(gmX + btnWidthV(gMinusBtn) + 18.0f, gBtnY);
 
-        ckptLabel.set(x, topV - 444.0f);
-        float actionY = topV - 540.0f;
-        clientBtn.set(x, actionY);
-        pauseBtn.set(x + 245.0f, actionY);
-        modelBtn.set(x + 490.0f, actionY);
-        clientLabel.set(x, topV - 588.0f);
-        statusLabel.set(x + 310.0f, topV - 588.0f);
-        messageLabel.set(x, topV - 624.0f);
-        relayLabel.set(x, topV - 660.0f);
-        footerLabel.set(x, bottomV + 50.0f);
+        float aBtnY = topV - 402.0f;
+        ascentLabel.text = fitText(ascentText(), 220.0f);
+        ascentLabel.set(left, aBtnY + 22.0f);
+        float ax2 = Math.max(left + 165.0f, left + labelWidthV(ascentLabel.text) + 28.0f);
+        ascentMinusBtn.set(ax2, aBtnY);
+        float apX = ax2 + btnWidthV(ascentMinusBtn) + 18.0f;
+        ascentPlusBtn.set(apX, aBtnY);
+        float spX = apX + btnWidthV(ascentPlusBtn) + 26.0f;
+        sprintBtn.set(spX, aBtnY);
+
+        relayLabel.text = fitText(relayLabel.text, maxW);
+        relayLabel.set(left, topV - 438.0f);
+
+        ckptLabel.text = fitText(ckptStatusText(), maxW);
+        ckptLabel.set(left, topV - 476.0f);
+
+        float actionY = topV - 564.0f;
+        float ax = left;
+        clientBtn.set(ax, actionY);
+        ax += btnWidthV(clientBtn) + 28.0f;
+        pauseBtn.set(ax, actionY);
+        ax += btnWidthV(pauseBtn) + 28.0f;
+        modelBtn.set(ax, actionY);
+
+        clientLabel.text = fitText(clientText(), 330.0f);
+        clientLabel.set(left, topV - 600.0f);
+        float statusX = left + labelWidthV(clientLabel.text) + 26.0f;
+        statusMaxWidthV = Math.max(120.0f, rightLimit - statusX);
+        statusLabel.set(statusX, topV - 600.0f);
+
+        messageLabel.text = fitText(lastMessage, maxW);
+        messageLabel.set(left, topV - 638.0f);
+
+        hintLabel.text = fitText("Auto-plays after k@N planning. Do NOT click Play manually.", maxW);
+        hintLabel.set(left, bottomV + 76.0f);
+
+        footerLabel.text = fitText("Open/Close: F8 or F7 (or top-bar icon)   |   Python 3.12 + torch, numpy, pyyaml", maxW);
+        footerLabel.set(left, bottomV + 38.0f);
+
+        refreshStatusLabel();
     }
 
     private String modeText() {
@@ -447,10 +787,26 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         return "Games: " + (g <= 0 ? "inf" : Integer.toString(g));
     }
 
+    private String ascentText() {
+        return "Asc: A" + currentAscent();
+    }
+
+    private String sprintText() {
+        if (isSprint()) return "Sprint: ON (A" + currentAscent() + "->A20)";
+        return "Sprint: OFF";
+    }
+
     private void message(String s) {
-        if (s != null && s.length() > 88) s = s.substring(0, 88);
         lastMessage = s == null ? "" : s;
-        if (messageLabel != null) messageLabel.text = lastMessage;
+        if (messageLabel != null) {
+            float maxW = 1190.0f;
+            messageLabel.text = fitText(lastMessage, maxW);
+        }
+    }
+
+    private String clientText() {
+        boolean paused = settings.getBool("paused", false);
+        return "AI client: " + (shownAlive ? "running" : "stopped") + (paused ? " (PAUSED)" : "");
     }
 
     private String ckptStatusText() {
@@ -461,19 +817,14 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
             if (!f.isAbsolute()) f = new File(settings.getString("root", ""), ck);
         }
         if (f != null && f.isFile()) {
-            String name = f.getName();
-            if (name.length() > 44) name = name.substring(0, 20) + "..." + name.substring(name.length() - 20);
-            return "Model: " + name + "  (ready)";
+            return "Model: " + f.getName() + "  (ready)";
         }
-        return "Model: not selected - click Select Model (.pt) or drop .pt in checkpoints folder";
+        return "Model: not selected - click Select Model (.pt)";
     }
 
     private void refreshLabels() {
         shownAlive = client != null && client.isAlive();
         boolean paused = settings.getBool("paused", false);
-        if (modeLabel != null) modeLabel.text = modeText();
-        if (gamesLabel != null) gamesLabel.text = gamesText();
-        if (ckptLabel != null) ckptLabel.text = ckptStatusText();
         for (int i = 0; i < kButtons.size(); i++) {
             kButtons.get(i).color = (K_PRESETS[i] == currentK()) ? Settings.GOLD_COLOR : Color.WHITE;
         }
@@ -482,16 +833,12 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
             gButtons.get(i).color = (G_PRESETS[i] == curG || (G_PRESETS[i] == 0 && curG < 0))
                     ? Settings.GOLD_COLOR : Color.WHITE;
         }
-        if (clientLabel != null) {
-            clientLabel.text = "AI client: " + (shownAlive ? "running" : "stopped") + (paused ? " (PAUSED)" : "");
-        }
-        if (clientBtn != null) clientBtn.label = shownAlive ? "Stop AI client" : (starting.get() ? "Starting..." : "Start AI client");
-        if (pauseBtn != null) {
-            pauseBtn.label = paused ? "Resume AI" : "Pause AI";
-            pauseBtn.color = paused ? Settings.GOLD_COLOR : Color.WHITE;
-        }
-        if (messageLabel != null) messageLabel.text = lastMessage;
-        refreshStatusLabel();
+        setButtonLabel(clientBtn, shownAlive ? "Stop AI client" : (starting.get() ? "Starting..." : "Start AI client"));
+        setButtonLabel(pauseBtn, paused ? "Resume AI" : "Pause AI");
+        if (pauseBtn != null) pauseBtn.color = paused ? Settings.GOLD_COLOR : Color.WHITE;
+        setButtonLabel(sprintBtn, sprintText());
+        if (sprintBtn != null) sprintBtn.color = isSprint() ? Settings.GOLD_COLOR : Color.WHITE;
+        layoutPanel();
     }
 
     private static File statusFile() {
@@ -522,8 +869,7 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         }
         boolean paused = settings.getBool("paused", false);
         if (paused) t = t + "  [PAUSED]";
-        if (t.length() > 68) t = t.substring(0, 68);
-        statusLabel.text = t;
+        statusLabel.text = fitText(t, statusMaxWidthV);
         statusLabel.color = isComputePhase() ? Settings.GOLD_COLOR : (paused ? Settings.GOLD_COLOR : Color.WHITE);
     }
 
@@ -556,27 +902,33 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
 
     private void closePanelForAutoStart() {
         if (panel == null || !panel.isUp) return;
-        panel.isUp = false;
-        BaseMod.modSettingsUp = false;
-        try {
-            if (panel.oldInputProcessor != null) Gdx.input.setInputProcessor(panel.oldInputProcessor);
-        } catch (Throwable ignored) {
-        }
-        try {
-            if (CardCrawlGame.cancelButton != null) CardCrawlGame.cancelButton.hide();
-        } catch (Throwable ignored) {
-        }
-        try {
-            if (CardCrawlGame.mainMenuScreen != null) CardCrawlGame.mainMenuScreen.lighten();
-        } catch (Throwable ignored) {
-        }
+        logFile("[close] auto-start");
+        closePanel();
     }
 
     /** Small floating hint on the left side below the top bar while computing (panel closed). */
     @Override
     public void receivePostRender(SpriteBatch sb) {
         try {
-            if (panel != null && panel.isUp) return;
+            // BaseMod does not render ModPanels outside the vanilla Mods-list screen, so draw it ourselves.
+            if (panel != null && panel.isUp) {
+                boolean wasDrawing = sb.isDrawing();
+                if (!wasDrawing) sb.begin();
+                sb.setColor(Color.WHITE);
+                panel.render(sb);
+                if (CardCrawlGame.cursor != null) {
+                    sb.setColor(Color.WHITE);
+                    CardCrawlGame.cursor.render(sb);
+                }
+                if (!wasDrawing) sb.end();
+                if (!panelRenderLogged) {
+                    panelRenderLogged = true;
+                    logFile("[render] panel drawn screen="
+                            + (CardCrawlGame.mainMenuScreen == null ? "null" : CardCrawlGame.mainMenuScreen.screen)
+                            + " elems=" + panel.getUIElements().size());
+                }
+                return;
+            }
             Process p = client;
             if (p == null || !p.isAlive() || !isComputePhase() || liveText.isEmpty()) return;
             if (FontHelper.panelNameFont == null) return;
@@ -700,6 +1052,10 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         settings = ModSettings.load();
         String character = settings.getString("character", "watcher");
         int k = currentK();
+        int startAsc = currentAscent();
+        int climbTo = settings.getInt("climb_to", -1);
+        // Sprint mode runs until A20 is beaten, so the Games cap does not apply.
+        int gamesArg = climbTo >= 0 ? 0 : Math.max(0, settings.getInt("games", 0));
 
         List<String> cmd = new ArrayList<>();
         cmd.add(python);
@@ -709,12 +1065,11 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
         cmd.add("--ckpt");
         cmd.add(ckptFile.getAbsolutePath());
         cmd.add("--asc");
-        cmd.add(Integer.toString(settings.getInt("asc", 20)));
+        cmd.add(Integer.toString(startAsc));
         cmd.add("--games");
-        cmd.add(Integer.toString(settings.getInt("games", 0)));
+        cmd.add(Integer.toString(gamesArg));
         cmd.add("--k_at");
         cmd.add(Integer.toString(k));
-        int climbTo = settings.getInt("climb_to", -1);
         if (climbTo >= 0) {
             cmd.add("--climb_to");
             cmd.add(Integer.toString(climbTo));
@@ -754,9 +1109,12 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
             livePhase = "";
             liveText = "";
             client = pb.start();
-            int g = settings.getInt("games", 0);
+            final int msgAsc = startAsc, msgClimb = climbTo, msgGames = gamesArg;
             ui(() -> {
-                message("AI client started (k@" + k + ", games=" + (g == 0 ? "inf" : g) + ")");
+                String ascTxt = msgClimb >= 0
+                        ? "sprint A" + msgAsc + "->A" + msgClimb
+                        : "A" + msgAsc + ", games=" + (msgGames == 0 ? "inf" : msgGames);
+                message("AI client started (k@" + k + ", " + ascTxt + ")");
                 refreshLabels();
             });
         } catch (IOException e) {
@@ -790,10 +1148,21 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
                     if (!startDir.isDirectory()) startDir = new File(System.getProperty("user.home", "."));
 
                     JFileChooser fc = new JFileChooser(startDir);
-                    fc.setDialogTitle("Select STS1AI model checkpoint (.pt)");
+                    fc.setDialogTitle("Select ScryZero model checkpoint (.pt)");
                     fc.setFileFilter(new FileNameExtensionFilter("PyTorch model (*.pt)", "pt"));
-                    if (fc.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
-                        chosen[0] = fc.getSelectedFile();
+                    JFrame topOwner = new JFrame();
+                    try {
+                        topOwner.setUndecorated(true);
+                        topOwner.setAlwaysOnTop(true);
+                        topOwner.setLocationRelativeTo(null);
+                        topOwner.setVisible(true);
+                        topOwner.toFront();
+                        topOwner.requestFocus();
+                        if (fc.showOpenDialog(topOwner) == JFileChooser.APPROVE_OPTION) {
+                            chosen[0] = fc.getSelectedFile();
+                        }
+                    } finally {
+                        topOwner.dispose();
                     }
                 });
             } catch (Throwable ignored) {
@@ -892,7 +1261,10 @@ public class Sts1AiMod implements PostInitializeSubscriber, PostUpdateSubscriber
                     && !relayMsg.equals("Relay restarted")
                     && !relayMsg.startsWith("Relay restarted")) {
                 // Non-fatal: config file is on disk; next game launch will load it even if hot-reload failed.
-                ui(() -> relayLabel.text = "Backend: " + rootDir.getAbsolutePath() + " (restart game once if relay not linked)");
+                ui(() -> {
+                    relayLabel.text = "Backend: " + rootDir.getAbsolutePath() + " (restart game if relay not linked)";
+                    layoutPanel();
+                });
             }
             return null;
         } catch (Throwable t) {

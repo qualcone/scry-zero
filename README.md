@@ -6,7 +6,7 @@
 
 **《杀戮尖塔》观者（Watcher）进阶 20（A20）纯神经网络强化学习 AI**
 
-[![Win Rate](https://img.shields.io/badge/A20_Win_Rate-85.4%25_(1000--Seed)-brightgreen)](#核心基准成绩)
+[![Win Rate](https://img.shields.io/badge/A20_Win_Rate-85.5%25_(2000--Seed)-brightgreen)](#核心基准成绩)
 [![Pass@8](https://img.shields.io/badge/Pass%408-99.2%25-blue)](#核心基准成绩)
 [![Search](https://img.shields.io/badge/Tree_Search-None_(Single_Forward)-orange)](#技术架构亮点)
 [![Params](https://img.shields.io/badge/Parameters-15.27M-purple)](#技术架构亮点)
@@ -36,15 +36,14 @@
 
 评估在**严格隔离的固定随机种子**上以**确定性贪心策略（Greedy, `argmax`）**完成（训练种子均 $\ge 10^9$，零重叠）。
 
-| 指标 | 当前阶段数值 | 说明 |
+| 指标 | 实测数值 | 说明 |
 | :--- | :---: | :--- |
-| **A20 胜率（Greedy）** | **85.40%** (`854 / 1000`) | 纯单步策略网络直出，无搜索 |
-| **平均到达层数** | **49.73** | 满层为 51 层（A20 第三幕双 Boss） |
-| **进第三幕双 Boss 率** | **91.8%** (`918 / 1000`) | 超过九成对局稳定进入 50 层双 Boss |
-| **第三幕双 Boss 胜率** | **93.2%** | 进入双 Boss 后的通关率 |
-| **Pass@8（适度采样）** | **99.17%** | 同种子 8 次采样可解率（Pass@16 达 `99.67%`） |
+| **A20 胜率（Greedy）** | **85.5%** (`2,000 局固定种子`) | 纯单步策略网络直出，无搜索 |
+| **平均到达层数** | **49.61** | 满层为 51 层（A20 第三幕双 Boss） |
+| **进入第三幕比例** | **92.8%** | 超过九成对局稳定进入第三幕 |
+| **Pass@8（同种子推演）** | **99.2%** | 同种子 8 次采样可解率（Pass@16 达 `99.7%`） |
 
-> *注：以上为当前 1,000-seed 阶段性基准；正式发布权重时将使用更大样本量（高置信度固定种子集）重新完整评估并更新榜单。*
+> *评估权重对应 Releases `v0.1.0` 中的纯 EMA 推理权重 `scryzero_watcher_5315M_ema.pt`（5.32B 步，FP16，29.2 MB）。*
 
 ---
 
@@ -66,14 +65,14 @@ pip install torch numpy pyyaml
 
 ### 2. 下载 EMA 推理权重
 
-从本仓库的 [Releases](../../releases) 下载最新的纯 EMA 推理权重（如 `scryzero_watcher_a20_ema.pt`），放入 `weights/` 目录。
+从本仓库的 [Releases](../../releases) 下载最新的纯 EMA 推理权重（如 `scryzero_watcher_5315M_ema.pt`），放入 `weights/` 目录。
 
 ### 3. 复现固定种子确定性评估
 
-配置好 `sts_env`（基于 `sts_lightspeed` 的 C++ 模拟器绑定）后，运行：
+配置好 `sts_env`（基于 [qualcone/sts_lightspeed](https://github.com/qualcone/sts_lightspeed) 的 C++ 模拟器绑定）后，运行：
 
 ```bash
-python -m sts1ai.evaluate --ckpt weights/scryzero_watcher_a20_ema.pt --games 5000 --asc 20 --greedy
+python -m sts1ai.evaluate --ckpt weights/scryzero_watcher_5315M_ema.pt --games 2000 --asc 20 --greedy
 ```
 
 ---
