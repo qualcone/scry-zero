@@ -83,7 +83,7 @@ python -m sts1ai.evaluate --ckpt weights/scryzero_watcher_5315M_ema.pt --games 2
 
 - **Mod 目录**：`mod/`（包含 Java 源码、`ModTheSpire.json`、构建脚本及预编译的 `STS1AILiveAssistant.jar`）
 - **Python 桥接入口**：`sts1ai/live/play.py`、`sts1ai/live/relay.py`
-- **完整安装与联动协议说明**：详见 [docs/live_game_bridge.md](docs/live_game_bridge.md) 及 [mod/说明.txt](mod/说明.txt)
+- **完整安装与联动说明**：详见 [mod/说明.txt](mod/说明.txt) 及 [mod/WORKSHOP_README.txt](mod/WORKSHOP_README.txt)
 
 基本流程：
 1. 安装 **ModTheSpire**、**BaseMod** 与 **CommunicationMod**；
@@ -124,8 +124,6 @@ flowchart LR
 ```text
 scry-zero/
 ├── README.md                  # 项目主页
-├── docs/
-│   └── live_game_bridge.md    # 实机游戏联动协议与架构文档
 ├── mod/
 │   ├── STS1AILiveAssistant.jar# 游戏内助手 Mod（可直接放入 mods/）
 │   ├── ModTheSpire.json
