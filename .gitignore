@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Private training configs & logs (never commit)
+configs/
+*.yaml
+*.yml
+runs/
+*.log
+*.tfevents*
+
+# Raw training checkpoints (publish EMA-only weights via GitHub Releases / Hugging Face)
+checkpoints/
+experiment_checkpoints/
+backups/
+backup_*/
+*.pt
+*.pth
+*.pkl
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

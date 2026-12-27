@@ -1,0 +1,10 @@
+{
+  "modid": "sts1ai_live",
+  "name": "STS1AI Live Assistant",
+  "author_list": ["sts1ai"],
+  "description": "In-game control panel for the STS1AI live AI assistant: k@N same-seed rollout mode, pause/resume, games count, and start/stop of the local Python AI client. Bundles the simulator backend (model weights .pt are not included and are selected by the user). Requires BaseMod and CommunicationMod, plus a local Python 3.12 environment.",
+  "version": "0.2.1",
+  "sts_version": "12-18-2022",
+  "mts_version": "3.30.0",
+  "dependencies": ["basemod", "CommunicationMod"]
+}

@@ -1,0 +1,119 @@
+STS1AI Live Assistant 使用说明（创意工坊版 v0.2.1）
+====================================================
+
+一句话概括
+----------
+在《杀戮尖塔》游戏内提供一个 AI 代打控制面板：选好 k@N 推演模式和连打局数，
+选好本地模型权重（.pt），点一下 Start 就能让 AI 自动爬塔；支持随时暂停/继续。
+模型权重文件不放在创意工坊包里，需按创意工坊页面的下载链接单独获取。
+
+一、运行前提（订阅者本机必须满足）
+----------------------------------
+1. Windows 64 位 + Steam 版《杀戮尖塔》。
+2. 在 Steam 创意工坊订阅以下 Mod：
+   - ModTheSpire          (id: 1605060445)
+   - BaseMod              (id: 1605833019)
+   - CommunicationMod     (id: 2131373661)
+   - 本 Mod：STS1AI Live Assistant
+   可选：Unlock Everything（账号未解锁观者或进阶难度时很有用）。
+3. 本机已安装 Python 3.12（64 位，必须是 3.12！）
+   - 模拟器桥接文件是 sts_env.cp312-win_amd64.pyd，只能被 Python 3.12 加载，
+     Python 3.11 / 3.13 都不行。安装时建议勾选 "Add python.exe to PATH"。
+4. 在该 Python 3.12 环境中安装依赖：
+       py -3.12 -m pip install torch numpy pyyaml
+   - 纯 CPU 版 PyTorch 即可运行（想装 GPU 版 CUDA PyTorch 也可以，客户端会自动优先用可用显卡）。
+   - 如果你平时用的是某个虚拟环境（venv），面板也会优先寻找后端目录下的 .venv。
+5. 从创意工坊页面的权重下载链接获取模型文件（.pt）。
+   当前配套权重（观者 Watcher A20 模型）：
+   - 文件名：best_3883M_ema.pt
+   - 大小：  25,770,479 字节（约 24.6 MB）
+   - SHA256：372a989aa32da4673660f9e9efe4df29099a7036860bc9e27c6fc57a18891766
+   （Windows 可用 certutil -hashfile best_3883M_ema.pt SHA256 校验）
+   注意：角色由权重文件本身决定，换其它角色的 .pt 权重即可代打对应角色。
+
+二、首次使用步骤
+----------------
+1. Steam 启动《杀戮尖塔》→ 选择 "Play with Mods"（Mod 版启动）。
+2. 在 Mod 列表勾选：BaseMod、CommunicationMod、STS1AI Live Assistant（按需加 Unlock Everything）。
+3. 强烈建议：在游戏内新建 / 切换到【2 号存档槽】专门给 AI 用，避免污染自己的存档；
+   在【设置】中开启【快速模式】（AI 出牌决策间隔很短，快速模式观战体验更好）。
+4. 回到主菜单，打开面板（三种方式任选）：
+   - 主菜单 → Mods → 点击 "STS1AI Live Assistant" 左侧的小图标；
+   - 或在 Mods 列表点中该行 → 点底部弹出的 Config 按钮；
+   - 或在主菜单 / Mods 界面直接按键盘 F8。
+5. 首次进入时面板会在后台自动完成：
+   - 把内置模拟器与 Python 代码释放到无空格目录 %PUBLIC%\STS1AI_live
+     （默认即 C:\Users\Public\STS1AI_live，无需手动改任何配置文件）；
+   - 自动查找本机 Python 3.12，生成 run_relay.bat；
+   - 写好 CommunicationMod 的 config.properties（若覆盖已有命令会备份为
+     config.properties.sts1ai.bak）并尝试立即连接中继。
+   若提示需要重启一次游戏才能让中继生效，退出并重新用 Mod 版启动一次即可。
+   面板底部会显示 Python 或依赖检查的错误提示，按提示装好再点 Start 即可。
+6. 点面板上的 "Select Model (.pt)" 按钮，选中刚下载的 best_3883M_ema.pt。
+   （或者把 .pt 文件放进 C:\Users\Public\STS1AI_live\checkpoints\ 目录，面板会自动识别最新放入的 .pt。）
+7. 选择 k@N 和 Games（连打几局），点 "Start AI client" 开始。
+   - 点 Start 后会先跑几秒 Python/依赖自检与权重加载，然后自动用当前 k 路数做开局推演。
+   - 【不需要手动开局】推演结束后 Python 会自动向游戏发送 START 指令（自动选好角色、进阶等级与种子），
+     游戏自己进入新一局。推演/对局期间留意左上角的小浮窗（或面板内 AI client 旁边的状态文字）即可。
+   - 推演开始时如果面板还开着，状态会显示在 AI client 右侧；即将自动开局时面板会自动关闭，不遮挡画面。
+
+三、k@N 推演模式说明
+--------------------
+- k@N = 开局时用同一个种子（seed）在本地模拟器里独立跑 N 条完整路线：
+  第 1 条为纯贪心（greedy），其余 N-1 条按策略分布做温和采样（不是换种子、也不是动作树分叉）。
+- 任意一条路线一旦通关，其余还没跑完的路线会【立即提前停止】（只要有一条能赢就够用，省掉多余推演）；
+  把这条已验证通关的路线作为计划，让真机用同一个种子开局并按计划动作执行。
+  - k@8 即 1 路贪心 + 7 路采样（推荐档，一次推演实测约 20~45 秒）。
+  - k@1 即纯在线贪心，不做整局推演，秒开局。
+- 面板提供 k@1 / 2 / 4 / 8 / 16 快捷按钮和 - / + 微调按钮（范围 1~32）。
+- 【推演期间游戏不会自动进入对局（还在本地模拟器里算），这是正常现象，请勿手动点 Play 开局！】
+  推演结束后游戏会被自动拉起开局。推演中和重推演中，屏幕左上方（顶部栏下方）会出现金色小提示
+  （如 "Planning k@8: 12s (2/8 routes done)..."），面板内 AI client 右侧也会同步显示实时状态。
+  如果在推演完成前手动开局或中途已经有残局，auto_resume 会自动接管当前对局，
+  并放弃开局推演出的 k@N 路线，转为在线策略代打。
+
+四、失配重同步与重推演机制
+--------------------------
+- 跟计划过程中每一步比对状态签名（层数、血量、牌组、回合、怪物血量等）：
+  - 真机界面流程差异（如选牌奖励拆成单独页面）：自动在计划后续步骤中对齐跳步（resync），继续跟计划。
+  - 个别手对不上或计划动作非法：该手临时用在线策略打，后面状态对上了会自动接回计划。
+  - 连续 24 手以上仍对不上（触发 plan_abort）：放弃当前旧计划 → 当前这场战斗用在线策略打完 →
+    回到下一张地图（MAP）界面时，自动从当前真实状态重新跑一轮 k@N 推演 → 接着按新计划打。
+    （同一张地图状态不会反复重算，单局重推演次数有上限保护。）
+
+五、面板按钮一览
+----------------
+- k@1 / k@2 / k@4 / k@8 / k@16 / - / +：切换推演路数 k（金色为当前选中）。
+- Games: 1 / 3 / 5 / 10 / inf / - / +：设定连打几局（inf = 无限续打，0 也表示无限）。
+  局数在下次点击 Start AI client 时生效，打满指定局数后 Python 客户端自动退出。
+- Select Model (.pt)：打开文件选择框挑选本地模型权重，路径保存在共享设置里，下次启动自动沿用。
+- Start AI client / Stop AI client：启动（含自动环境自检）/ 立即停止代打客户端。
+- Pause AI / Resume AI：实时暂停 / 继续（无需重启客户端）。
+  暂停后 AI 会在“下一手出牌或选择之前”停住，游戏画面保持当前状态，方便你随时接手或观察。
+  从面板重新点 Start 启动新客户端时，会自动解除上次的暂停状态。
+
+六、重要注意事项 / 常见问题
+---------------------------
+1. 本 Mod 仅用于【单机模式】，请勿与联机 Mod（如 Together in Spire）或其他会改规则的 Mod 混用。
+2. 不要同时在游戏目录 mods\ 文件夹里放旧的 STS1AILiveAssistant.jar！
+   ModTheSpire 会优先加载 mods\ 里的同名 Mod（版本相同或更高时直接忽略工坊版），
+   导致你在工坊更新的版本不生效。使用创意工坊版前请删除 mods\STS1AILiveAssistant.jar。
+3. CommunicationMod 的 command 会被它按空格强制切分（加引号也无效），
+   所以后端目录不要手动移到带空格的路径下；自动释放目录 C:\Users\Public\STS1AI_live 已避开此问题。
+4. 如果你平时用 CommunicationMod 同时跑别的外部脚本，本 Mod 会把它的启动命令改为指向本 AI 的中继
+   （原配置备份在同目录 config.properties.sts1ai.bak），请不要两边同时运行。
+5. 面板提示 "Deps missing..."：说明你的 Python 3.12 环境缺库或版本不是 3.12，
+   请在命令行执行：py -3.12 -m pip install torch numpy pyyaml 后重试。
+6. 日志与配置位置：
+   - 共享设置：%LOCALAPPDATA%\ModTheSpire\sts1ai_mod.json
+   - 客户端日志：<后端目录>\runs\live\play_console.log（默认 C:\Users\Public\STS1AI_live\runs\live\）
+   - 逐步决策记录：同目录下 policy-*.jsonl
+   - CommunicationMod 子进程报错：<游戏安装目录>\communication_mod_errors.log
+
+七、卸载
+--------
+在 Steam 创意工坊取消订阅并重启 ModTheSpire 即可。
+如需彻底清理，可手动删除后端释放目录（C:\Users\Public\STS1AI_live）与共享设置
+（%LOCALAPPDATA%\ModTheSpire\sts1ai_mod.json），以及 CommunicationMod 的
+config.properties.sts1ai.bak（如需恢复原中继命令，把它内容拷回 config.properties）。
+卸载不影响你的游戏存档文件。
