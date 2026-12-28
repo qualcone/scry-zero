@@ -1,0 +1,10 @@
+# Core runtime dependencies (inference, evaluation, and live game assistant)
+# Note: On Windows or CUDA systems, install the matching PyTorch wheel first from
+# https://pytorch.org/get-started/locally/ (e.g., CUDA 12.x build).
+# torch.compile (Plan F) requires Linux + Triton; Windows inference/live-mod runs in eager mode automatically.
+torch>=2.4.0
+numpy>=1.24.0
+pyyaml>=6.0
+
+# Optional: TensorBoard logging for training
+# tensorboard>=2.14.0

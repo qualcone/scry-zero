@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scry-zero"
+version = "0.1.0"
+description = "Pure neural network RL agent for Slay the Spire Watcher Ascension 20 (A20)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "qualcone" },
+]
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.24.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "tensorboard>=2.14.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/qualcone/scry-zero"
+Repository = "https://github.com/qualcone/scry-zero"
+Issues = "https://github.com/qualcone/scry-zero/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sts1ai*"]

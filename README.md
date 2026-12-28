@@ -11,6 +11,7 @@
 [![Search](https://img.shields.io/badge/Tree_Search-None_(Single_Forward)-orange)](#技术架构亮点)
 [![Params](https://img.shields.io/badge/Parameters-15.27M-purple)](#技术架构亮点)
 [![Live Mod](https://img.shields.io/badge/Slay_the_Spire-Live_Assistant_Mod-red)](#实机游戏联动mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
 *Scry（预见） × Zero（从零学习） · 无需 MCTS 树搜索 · 单步毫秒级直出*
 
@@ -24,8 +25,8 @@
 
 **ScryZero** 是一个完全由深度强化学习端到端训练出的《杀戮尖塔（Slay the Spire）》**观者（Watcher）A20** 智能体。
 
-模型参数量仅 **15.27M**，在**不使用任何 MCTS 树搜索或人工规则兜底**的前提下，单次前向推理直接输出全局最优动作，完整涵盖：
-- **宏观构筑**：涅奥（Neow）开局、路线规划、卡牌三选一、商店买卖与删牌、营火升级/休息、随机事件（含 Match & Keep 翻牌）、Boss 遗物抉择。
+模型参数量仅 **15.27M**，在**不使用任何 MCTS 树搜索或人工战斗/构筑规则兜底**的前提下，单次前向推理直接输出全局最优动作，完整涵盖：
+- **宏观构筑**：涅奥（Neow）开局、路线规划、卡牌三选一、商店买卖与删牌、营火升级/休息、随机事件（注：翻牌事件 Match & Keep 由 `matchkeep.py` 辅助记忆已翻开牌位，并调用策略网络自身打分决定是否凑对保留）、Boss 遗物抉择。
 - **微观战斗**：姿态切换（平静 / 愤怒 / 神格）、预见（Scry）、保留（Retain）、药水使用与替换、斩杀计算、以及 A20 第三幕双 Boss 应对。
 
 > **开源说明**：本仓库开源模型架构、评估脚本、训练框架源码、实机联动桥接与游戏内助手 Mod，并在 Releases 中提供**纯 EMA 推理权重**（不包含私有训练配置文件与原始优化器状态）。
@@ -51,6 +52,8 @@
 
 ### 1. 环境准备
 
+要求 **Python >= 3.10**、**PyTorch >= 2.4.0**（训练侧使用了 `torch.compile` 融合、BF16 与 Muon 优化器；Windows 实机联动和推理默认走 eager 模式，无需 Triton）：
+
 ```bash
 git clone https://github.com/qualcone/scry-zero.git
 cd scry-zero
@@ -60,7 +63,11 @@ python -m venv .venv
 # Linux / macOS:
 source .venv/bin/activate
 
-pip install torch numpy pyyaml
+# 推荐先按本机 CUDA/CPU 环境安装对应版本的 PyTorch >= 2.4（https://pytorch.org/get-started/locally/）
+pip install -r requirements.txt
+# 或以可编辑包方式安装（训练额外加 [train] 安装 tensorboard）：
+# pip install -e .
+# pip install -e ".[train]"
 ```
 
 ### 2. 下载 EMA 推理权重
@@ -124,6 +131,9 @@ flowchart LR
 ```text
 scry-zero/
 ├── README.md                  # 项目主页
+├── LICENSE                    # MIT 开源协议
+├── pyproject.toml             # Python 包元数据与版本约束
+├── requirements.txt           # 依赖清单（torch>=2.4.0 等）
 ├── mod/
 │   ├── STS1AILiveAssistant.jar# 游戏内助手 Mod（可直接放入 mods/）
 │   ├── ModTheSpire.json
@@ -149,3 +159,9 @@ scry-zero/
 
 - 感谢 [sts_lightspeed](https://github.com/gamerpuppy/sts_lightspeed) 提供的高性能 C++《杀戮尖塔》模拟器内核；
 - 感谢 **ModTheSpire**、**BaseMod** 与 **CommunicationMod** 社区为《杀戮尖塔》AI 联动提供的基础设施。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源，欢迎自由使用、修改与二次分发（含游戏内 Mod）。
