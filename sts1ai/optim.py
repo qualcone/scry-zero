@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 
 # names (prefix match on the module path) that never use Muon
-MUON_EXCLUDE = ("obs_mlp.0.", "mon_proj.0.", "tokf.", "attr_proj.", "upg_proj.", "sel_task_proj.", "cand_h.", "cand_card.", "cand_fx_ext.", "cand_unlock.", "map_mlp.", "draft_mlp.", "draft_card_proj.", "draft_rel.", "draft_boss.", "draft_ext.", "neow_mlp.", "neow_boss.", "base_head.", "pot_tgt.",
+MUON_EXCLUDE = ("obs_mlp.0.", "mon_proj.0.", "tokf.", "attr_proj.", "upg_proj.", "sel_task_proj.", "cand_h.", "cand_card.", "cand_fx_ext.", "cand_unlock.", "map_mlp.", "draft_mlp.", "draft_card_proj.", "draft_rel.", "draft_boss.", "draft_ext.", "neow_mlp.", "neow_boss.", "shop_mlp.", "shop_card_proj.", "shop_rel.", "shop_pot.", "shop_owned_rel.", "shop_h.", "base_head.", "pot_tgt.",
                 "v_combat.2.", "v_macro.2.", "aux.2.",
                 "u_gx.", "u_attr.", "u_pot.", "u_cand.", "u_map.", "u_neow.", "u_orel.", "u_opot.", "act_mlp.3.")   # v3: feature inputs + scorer output   # output layers (HL-Gauss value bins, aux) stay on Adam
 

@@ -6,10 +6,10 @@
 
 **《杀戮尖塔》观者（Watcher）进阶 20（A20）纯神经网络强化学习 AI**
 
-[![Win Rate](https://img.shields.io/badge/A20_Win_Rate-85.5%25_(2000--Seed)-brightgreen)](#核心基准成绩)
+[![Win Rate](https://img.shields.io/badge/A20_Win_Rate-88.35%25_(4000--Seed)-brightgreen)](#核心基准成绩)
 [![Pass@8](https://img.shields.io/badge/Pass%408-99.2%25-blue)](#核心基准成绩)
 [![Search](https://img.shields.io/badge/Tree_Search-None_(Single_Forward)-orange)](#技术架构亮点)
-[![Params](https://img.shields.io/badge/Parameters-15.27M-purple)](#技术架构亮点)
+[![Params](https://img.shields.io/badge/Parameters-15.31M-purple)](#技术架构亮点)
 [![Live Mod](https://img.shields.io/badge/Slay_the_Spire-Live_Assistant_Mod-red)](#实机游戏联动mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
@@ -25,7 +25,7 @@
 
 **ScryZero** 是一个完全由深度强化学习端到端训练出的《杀戮尖塔（Slay the Spire）》**观者（Watcher）A20** 智能体。
 
-模型参数量仅 **15.27M**，在**不使用任何 MCTS 树搜索或人工战斗/构筑规则兜底**的前提下，单次前向推理直接输出全局最优动作，完整涵盖：
+模型参数量仅 **15.31M**，在**不使用任何 MCTS 树搜索或人工战斗/构筑规则兜底**的前提下，单次前向推理直接输出全局最优动作，完整涵盖：
 - **宏观构筑**：涅奥（Neow）开局、路线规划、卡牌三选一、商店买卖与删牌、营火升级/休息、随机事件（注：翻牌事件 Match & Keep 由 `matchkeep.py` 辅助记忆已翻开牌位，并调用策略网络自身打分决定是否凑对保留）、Boss 遗物抉择。
 - **微观战斗**：姿态切换（平静 / 愤怒 / 神格）、预见（Scry）、保留（Retain）、药水使用与替换、斩杀计算、以及 A20 第三幕双 Boss 应对。
 
@@ -39,12 +39,12 @@
 
 | 指标 | 实测数值 | 说明 |
 | :--- | :---: | :--- |
-| **A20 胜率（Greedy）** | **85.5%** (`2,000 局固定种子`) | 纯单步策略网络直出，无搜索 |
-| **平均到达层数** | **49.61** | 满层为 51 层（A20 第三幕双 Boss） |
-| **进入第三幕比例** | **92.8%** | 超过九成对局稳定进入第三幕 |
+| **A20 胜率（Greedy，标准固定种子）** | **88.1%** (`1..2000`，均层 `49.46`) | 较 `v0.1.0`（`85.5%`）提升 **`+2.6%`**，进第三幕 `92.2%` |
+| **A20 胜率（Greedy，全新随机种子）** | **88.6%** (`2,000 局`，均层 `49.42`) | 与 `1..2000` 及训练集完全隔离，进第三幕 `92.4%` |
+| **合计 4,000 隔离种子平均胜率** | **88.35%** | 纯单步策略网络直出，无 MCTS 搜索 |
 | **Pass@8（同种子推演）** | **99.2%** | 同种子 8 次采样可解率（Pass@16 达 `99.7%`） |
 
-> *评估权重对应 Releases `v0.1.0` 中的纯 EMA 推理权重 `scryzero_watcher_5315M_ema.pt`（5.32B 步，FP16，29.2 MB）。*
+> *评估权重对应 Releases `v0.2.0` 中的纯 EMA 推理权重 `scryzero_watcher_5744M_ema.pt`（5.74B 步，FP16，29.28 MB，含 `shop_head` 商店专用头；`v0.1.0` `5315M` 历史基线为 `85.5%`）。*
 
 ---
 
@@ -72,14 +72,14 @@ pip install -r requirements.txt
 
 ### 2. 下载 EMA 推理权重
 
-从本仓库的 [Releases](../../releases) 下载最新的纯 EMA 推理权重（如 `scryzero_watcher_5315M_ema.pt`），放入 `weights/` 目录。
+从本仓库的 [Releases](../../releases) 下载最新的纯 EMA 推理权重（如 `v0.2.0` 的 `scryzero_watcher_5744M_ema.pt`），放入 `weights/` 目录。
 
 ### 3. 复现固定种子确定性评估
 
 配置好 `sts_env`（基于 [qualcone/sts_lightspeed](https://github.com/qualcone/sts_lightspeed) 的 C++ 模拟器绑定）后，运行：
 
 ```bash
-python -m sts1ai.evaluate --ckpt weights/scryzero_watcher_5315M_ema.pt --games 2000 --asc 20 --greedy
+python -m sts1ai.evaluate --ckpt weights/scryzero_watcher_5744M_ema.pt --games 2000 --asc 20 --greedy
 ```
 
 ---

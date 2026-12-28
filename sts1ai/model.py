@@ -250,7 +250,7 @@ class PolicyNetV2(PolicyNet):
                  rest_head=False, widen_init="zero", mon_halfdead=True, cand_card_ctx=False,
                  cand_fx_ext=False, pair_untgt_mmean=False, map_head=False, draft_head=False, draft_relics=False,
                  loop_n=0, loop_init="copy_last", loop_inject=True, loop_scope="all", attn_gate=False,
-                 cand_unlock=False, neow_head=False, neow_replace=False, draft_replace=False, symmetric_rewards=False, gold_first=False, rw_card_ptr_scale=1.0, time_warp=False, dmg_features=False, stance_ext=False, threat_head=False, te_haste=False, combat_ext=False, cand_potion_ctx=False, depth_grow=None, grown_blocks=(), cand_width=64, cand_h_width=16, last_block_modality_ffn=False, boss_lora_rank=0, boss_lora_shared=False, boss_lora_disabled=False, combo_head=False, attn_head_gate=False):
+                 cand_unlock=False, neow_head=False, neow_replace=False, draft_replace=False, symmetric_rewards=False, gold_first=False, rw_card_ptr_scale=1.0, time_warp=False, dmg_features=False, stance_ext=False, threat_head=False, te_haste=False, combat_ext=False, cand_potion_ctx=False, depth_grow=None, grown_blocks=(), cand_width=64, cand_h_width=16, last_block_modality_ffn=False, boss_lora_rank=0, boss_lora_shared=False, boss_lora_disabled=False, combo_head=False, attn_head_gate=False, shop_head=False):
         if cand_width not in (64, 128):
             raise ValueError("cand_width must be 64 or 128")
         if cand_h_width not in (16, 32):
@@ -618,6 +618,7 @@ class PolicyNetV2(PolicyNet):
             self.draft_ext = nn.Linear(16 + 8 + 2, 64, bias=False)
             nn.init.zeros_(self.draft_ext.weight)
         self._init_neow(lay, Th, neow_head, neow_replace)
+        self._init_shop(lay, Th, d, shop_head)
 
     def _init_neow(self, lay, Th, neow_head, neow_replace):
         # Neow head (2026-12-08): the 4 Neow options sat on generic choice slots 0..3 scored by base_head from the
@@ -694,6 +695,131 @@ class PolicyNetV2(PolicyNet):
         glob = torch.cat([r, self.map_h(h).float()], -1).unsqueeze(1).expand(B, 7, 29)
         x = torch.cat([rooms, burn, route, prod, glob], -1)
         return self.map_mlp(x.to(h.dtype)).squeeze(-1).float() * on.unsqueeze(1)
+
+    def _init_shop(self, lay, Th, d, shop_head):
+        # Shop head: scores all 15 shop actions (7 cards, 3 relics, 3 potions, remove, leave) through one shared
+        # nonlinear MLP on a common price/gold/context scale, bypassing the 256-dim global bottleneck for
+        # offer_relics (546) and offer_potions (234). Zero-init output -> bit-identical on load.
+        self.shop_head = bool(shop_head)
+        if not self.shop_head:
+            return
+        self.shop_screen = lay["screen"][0] + 8            # ScreenState::SHOP_ROOM
+        self.shop_key = G["shop"] * MAX_SLOT
+        self.run_start = lay["run"][0]
+        self.relic_start, self.n_relics = lay["relics"][0], lay["relics"][1]
+        self.pot_start = lay["potions"][0]
+        self.offer_rel_start = lay["offer_relics"][0]      # 3 * (181 + 1) = 546
+        self.offer_pot_start = lay["offer_potions"][0]     # 5 * (44 + 1) + 9 = 234
+        self.n_potions = (lay["potions"][1] - 1) // 5      # 44
+        a_dim = self.card_attr.shape[1]
+        self.shop_card_proj = nn.Linear(d, 32)
+        self.shop_rel = nn.Linear(self.n_relics, 32, bias=False)
+        self.shop_pot = nn.Linear(self.n_potions, 32, bias=False)
+        self.shop_remove_emb = nn.Parameter(torch.randn(1, 1, 32) * 0.02)
+        self.shop_leave_emb = nn.Parameter(torch.randn(1, 1, 32) * 0.02)
+        self.shop_owned_rel = nn.Linear(self.n_relics, 16, bias=False)
+        self.shop_h = nn.Linear(Th, 16)
+        # per-opt: ctx(32) + attr(A) + cop(2) + econ(4) + cat_oh(5)
+        # shared : deck(13) + run(13) + owned_rel(16) + rel_cnt(1) + pot_info(2) + h(16) = 61
+        in_dim = 32 + a_dim + 2 + 4 + 5 + 61
+        self.shop_mlp = nn.Sequential(nn.Linear(in_dim, 64), nn.GELU(), nn.Linear(64, 1))
+        nn.init.zeros_(self.shop_mlp[-1].weight)
+        nn.init.zeros_(self.shop_mlp[-1].bias)
+
+    def shop_logits(self, obs, h, ids, grp, valid, cctx, tokf, lut, idx):
+        """Sparse bonus [b, 15] on shop_card[0..6], shop_relic[0..2], shop_potion[0..2], remove, leave."""
+        b = int(idx.shape[0])
+        dev = obs.device
+        o = obs.index_select(0, idx).float()
+        h_s = h.index_select(0, idx)
+        ids_s = ids.index_select(0, idx)
+        grp_s = grp.index_select(0, idx)
+        valid_s = valid.index_select(0, idx)
+        cctx_s = cctx.index_select(0, idx)
+        tokf_s = tokf.index_select(0, idx).float()
+        lut_s = lut.index_select(0, idx)
+
+        # 7 shop card tokens
+        sc_pos = lut_s[:, self.shop_key:self.shop_key + 7]                               # [b,7]
+        sc_has = sc_pos >= 0
+        sc_pos_c = sc_pos.clamp(min=0)
+        sc_ctx = torch.gather(cctx_s, 1, sc_pos_c.unsqueeze(-1).expand(-1, -1, cctx_s.shape[-1]))
+        sc_ctx_p = self.shop_card_proj(sc_ctx).float() * sc_has.unsqueeze(-1).float()    # [b,7,32]
+        sc_price = torch.gather(tokf_s[..., 1], 1, sc_pos_c).unsqueeze(-1) * sc_has.unsqueeze(-1).float()  # [b,7,1]
+        sc_ids = torch.where(sc_has, torch.gather(ids_s, 1, sc_pos_c), torch.zeros_like(sc_pos_c))
+        a_dim = self.card_attr.shape[1]
+        sc_attr = self.card_attr[sc_ids].float() * sc_has.unsqueeze(-1).float()          # [b,7,A]
+
+        # Deck composition + duplicate count for shop cards
+        deck_m = valid_s & (grp_s == G["deck"])
+        deck_mf = deck_m.float()
+        deck_sz = deck_mf.sum(1, keepdim=True)
+        deck_cid = ids_s >> 1
+        sc_cid = sc_ids >> 1
+        same_cid = (sc_cid.unsqueeze(2) == deck_cid.unsqueeze(1)) & deck_m.unsqueeze(1) & sc_has.unsqueeze(2)
+        n_cop = same_cid.sum(-1).float()
+        sc_cop = torch.stack([(n_cop / 4.0).clamp(max=2.0), (n_cop > 0).float()], -1)    # [b,7,2]
+
+        # 3 offered relics
+        r_stride = self.n_relics + 1
+        rel_blk = o[:, self.offer_rel_start:self.offer_rel_start + 3 * r_stride].reshape(b, 3, r_stride)
+        rel_oh = rel_blk[:, :, :self.n_relics]
+        rel_price = rel_blk[:, :, self.n_relics:self.n_relics + 1]                       # [b,3,1]
+        rel_ctx = self.shop_rel(rel_oh.to(h_s.dtype)).float()                            # [b,3,32]
+
+        # 3 offered potions + removeCost
+        p_stride = self.n_potions + 1
+        pot_blk = o[:, self.offer_pot_start:self.offer_pot_start + 3 * p_stride].reshape(b, 3, p_stride)
+        pot_oh = pot_blk[:, :, :self.n_potions]
+        pot_price = pot_blk[:, :, self.n_potions:self.n_potions + 1]                     # [b,3,1]
+        pot_ctx = self.shop_pot(pot_oh.to(h_s.dtype)).float()                            # [b,3,32]
+        rem_price = o[:, self.offer_pot_start + 5 * p_stride + 5:self.offer_pot_start + 5 * p_stride + 6].unsqueeze(1)  # [b,1,1]
+        leave_price = torch.zeros(b, 1, 1, device=dev)
+
+        opt_ctx = torch.cat([sc_ctx_p, rel_ctx, pot_ctx,
+                             self.shop_remove_emb.float().expand(b, 1, -1),
+                             self.shop_leave_emb.float().expand(b, 1, -1)], 1)           # [b,15,32]
+        opt_attr = torch.cat([sc_attr, torch.zeros(b, 8, a_dim, device=dev)], 1)         # [b,15,A]
+        opt_cop = torch.cat([sc_cop, torch.zeros(b, 8, 2, device=dev)], 1)               # [b,15,2]
+        prices = torch.cat([sc_price, rel_price, pot_price, rem_price, leave_price], 1)  # [b,15,1]
+
+        r = o[:, self.run_start:self.run_start + 13]
+        gold_200 = (r[:, 3:4] * 1.5).unsqueeze(1)                                        # [b,1,1], same /200 scale
+        rem_gold = (gold_200 - prices).clamp(-2.0, 3.0)
+        price_frac = (prices / gold_200.clamp(min=0.05)).clamp(max=2.0)
+        afford = (gold_200 >= prices - 1e-4).float()
+        econ = torch.cat([prices, rem_gold, price_frac, afford], -1)                     # [b,15,4]
+
+        cat_idx = torch.tensor([0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 4], device=dev)
+        cat_oh = F.one_hot(cat_idx, 5).float().unsqueeze(0).expand(b, -1, -1)            # [b,15,5]
+
+        # Shared deck + run + owned relics + potion belt + trunk
+        d_attr = self.card_attr[ids_s].float()
+        type_cnt = (d_attr[..., :6] * deck_mf.unsqueeze(-1)).sum(1) / 15.0
+        raw_cost = (d_attr[..., 18] * 3.0).round()
+        is_x = d_attr[..., 19] > 0.5
+        playable_c = deck_m & (~is_x) & (d_attr[..., :3].sum(-1) > 0.5)
+        cost_hist = torch.stack([
+            (playable_c & (raw_cost == 0)).float().sum(1) / 15.0,
+            (playable_c & (raw_cost == 1)).float().sum(1) / 15.0,
+            (playable_c & (raw_cost == 2)).float().sum(1) / 15.0,
+            (playable_c & (raw_cost >= 3)).float().sum(1) / 15.0,
+            (deck_m & is_x).float().sum(1) / 5.0,
+        ], -1)
+        upg_frac = ((ids_s & 1).float() * deck_mf).sum(1, keepdim=True) / deck_sz.clamp(min=1.0)
+        deck_f = torch.cat([deck_sz / 30.0, type_cnt, cost_hist, upg_frac], -1)          # [b,13]
+
+        owned_rel = o[:, self.relic_start:self.relic_start + self.n_relics]
+        owned_rel_emb = self.shop_owned_rel(owned_rel.to(h_s.dtype)).float()             # [b,16]
+        rel_cnt = (owned_rel.sum(1, keepdim=True) / 20.0).clamp(max=2.0)                 # [b,1]
+        pot_cap = o[:, self.pot_start:self.pot_start + 1]                                # [b,1] (cap/5)
+        pot_slots = o[:, self.pot_start + 1:self.pot_start + 1 + 5 * self.n_potions].reshape(b, 5, self.n_potions)
+        empty_pot = (pot_slots[:, :, 0] > 0.5).float().sum(1, keepdim=True) / 5.0        # [b,1]
+
+        shared = torch.cat([deck_f, r, owned_rel_emb, rel_cnt, pot_cap, empty_pot,
+                            self.shop_h(h_s).float()], -1).unsqueeze(1).expand(b, 15, -1)  # [b,15,61]
+        x = torch.cat([opt_ctx, opt_attr, opt_cop, econ, cat_oh, shared], -1)
+        return self.shop_mlp(x.to(h_s.dtype)).squeeze(-1).float()                        # [b,15]
 
     def draft_logits(self, obs, h, ids, grp, valid, cctx, lut, idx):
         """Sparse bonus [b, 21] on rw_card[0..19] and rw_skip (index 20) for precomputed pure card-reward rows `idx`."""
@@ -961,6 +1087,11 @@ class PolicyNetV2(PolicyNet):
             di = torch.nonzero(on_b, as_tuple=True)[0]
             if di.numel() > 0:
                 d_idx = di
+        s_idx = None
+        if self.shop_head:
+            si = torch.nonzero(obs[:, self.shop_screen] > 0.5, as_tuple=True)[0]
+            if si.numel() > 0:
+                s_idx = si
         tok, tokf, valid = tok[:, :Lmax], tokf[:, :Lmax], valid[:, :Lmax]
         ids = tok[..., 0].long()
         grp = tok[..., 1].long()
@@ -1168,6 +1299,11 @@ class PolicyNetV2(PolicyNet):
                 logits = logits.index_put((d_idx.unsqueeze(1), cols.unsqueeze(0)), d_val.to(logits.dtype))
             else:
                 logits = logits.index_add(0, d_idx, row_d)
+        if s_idx is not None:
+            s_val = self.shop_logits(obs, h, ids, grp, valid, cctx, tokf, lut, s_idx)
+            sc0 = L["shop_card"]
+            row_s = F.pad(s_val, (sc0, logits.shape[1] - sc0 - 15))
+            logits = logits.index_add(0, s_idx, row_s)
         eff_mask = mask
         if self.gold_first and hasattr(self, "rw_screen"):
             _r0, _rg = L["rw_card"], L["rw_gold"]
@@ -1196,7 +1332,7 @@ class PolicyNetV2(PolicyNet):
 def widen_groups(net):
     """Hidden spaces of PolicyNetV2 that can be widened: (producer Linear, [consumer Linears]), in forward order."""
     names = {n for n, m in net.named_modules() if isinstance(m, nn.Linear)}
-    heads = ["base_head", "v_combat.0", "v_macro.0", "aux.0", "cand_h", "rest_h", "map_h", "draft_h"]
+    heads = ["base_head", "v_combat.0", "v_macro.0", "aux.0", "cand_h", "rest_h", "map_h", "draft_h", "shop_h"]
     g = [("obs_mlp.0", ["obs_mlp.2"]),
          ("obs_mlp.2", ["obs_mlp.4", "obs_skip", "obs_skip_ptr"]),
          ("trunk.0", ["trunk.2"]),
