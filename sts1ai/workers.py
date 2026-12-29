@@ -117,6 +117,8 @@ def make_specs(n_envs):
         "act": ((n_envs,), np.int64),
         "rew": ((n_envs,), np.float32),
         "done": ((n_envs,), np.uint8),
+        "version": ((n_envs,), np.int64),
+        "current": ((n_envs,), np.int64),
         "aux": ((n_envs, N_AUX), np.float32),   # auxiliary reward channels, see AUX_NAMES
         "aux_cut": ((n_envs,), np.uint8),       # bit 0 ends fight damage, bit 1 masks missing win labels
         "dbg": ((n_envs, 8), np.int64),         # watchdog breadcrumb per worker (row lo): stage/env/act/screen/floor/pkind/id/ib
@@ -320,7 +322,10 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
     ds_no_ban = bool(ds_cfg.get("no_random_ban", True))
     from sts1ai.sil import target_step
     sil_enabled = ds_enabled and bool(ds_cfg.get("sil_enabled", False))
+    ds_fatal_battle = ds_enabled and bool(ds_cfg.get("fatal_battle_only", False))
     ds_targets = [None] * len(envs)
+    battle_entry = [(0, 0)] * len(envs)
+    is_fatal_battle = [False] * len(envs)
     import itertools
     serial = itertools.count()
     run_ids = [None] * len(envs)
@@ -385,8 +390,8 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
     mk_hist = [[] for _ in envs]
     ror_mk_hist = [[] for _ in envs]
 
-    def _pipe_mk_score(obs_np, tok_np, tokf_np, mask_np, n_cards: int):
-        pipe.send(("mk_probe", obs_np, tok_np, tokf_np, mask_np, int(n_cards)))
+    def _pipe_mk_score(ver, obs_np, tok_np, tokf_np, mask_np, n_cards: int):
+        pipe.send(("mk_probe", obs_np, tok_np, tokf_np, mask_np, int(n_cards), ver))
         rep = pipe.recv()
         if isinstance(rep, tuple) and rep[0] == "mk_scores":
             return rep[1]
@@ -397,7 +402,7 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
             return
         e_ = envs[idx_e]
         if e_.in_match_keep():
-            pairs = resolve_match_keep(e_, _pipe_mk_score)
+            pairs = resolve_match_keep(e_, lambda *args: _pipe_mk_score(int(buf.arr["version"][lo+idx_e]), *args))
             if run_meta[idx_e] is not None:
                 mk_hist[idx_e].extend(pairs)
             elif ror_base[idx_e] is not None:
@@ -472,6 +477,7 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
         return bs, bc
 
     def reset(i):
+        buf.arr["version"][lo+i]=buf.arr["current"][lo+i]
         e = envs[i]
         e.give_keys = False
         started = False
@@ -643,14 +649,49 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                 ban_salt[i], banned_cids[i] = _sample_bans()
         hist[i] = []
         mk_hist[i] = []
+        battle_entry[i] = (0, 0)
         ds_targets[i] = run_ids[i] = None
         is_dead_seed[i] = False
+        is_fatal_battle[i] = False
         ep_seed[i] = None
         if not started:
+            if not is_eval[i]:
+                probs=asc_probs/asc_probs.sum()
+                proposal=(int(seed_base+rng.integers(0,2**62)),int(rng.choice(len(probs),p=probs)),*_sample_bans())
+                pipe.send(("lease",bool(wants_dead_seed[i]),proposal))
+                ver,mode,ticket=pipe.recv()
+                buf.arr["version"][lo+i]=ver
+                if mode=="dead": ds_q.append(ticket)
+                else: run_q.append(ticket)
             if wants_dead_seed[i] and ds_q:
-                run_seed, a_run, ds_targets[i], run_ids[i] = ds_q.popleft()
-                set_start(i, mode="dead_seed", seed=run_seed, asc=a_run)
-                e.reset(run_seed, a_run)
+                tk = ds_q.popleft()
+                if len(tk) == 5:
+                    run_seed, a_run, ds_targets[i], fatal_entry, run_ids[i] = tk
+                else:
+                    run_seed, a_run, ds_targets[i], run_ids[i] = tk
+                    fatal_entry = None
+                replayed_ok = False
+                if ds_fatal_battle and fatal_entry is not None:
+                    pre_acts, pre_mk = fatal_entry
+                    set_start(i, mode="dead_battle", seed=run_seed, asc=a_run)
+                    if hasattr(e, "set_match_keep_replay"):
+                        e.set_match_keep_replay(list(pre_mk) if pre_mk else [])
+                    try:
+                        e.reset(run_seed, a_run)
+                        ok_r = True
+                        for a_ in pre_acts:
+                            if not e.step(int(a_)) or e.done():
+                                ok_r = False
+                                break
+                        if ok_r and not e.done() and e.info().get("in_battle"):
+                            replayed_ok = True
+                            is_fatal_battle[i] = True
+                    finally:
+                        if hasattr(e, "set_match_keep_replay"):
+                            e.set_match_keep_replay([])
+                if not replayed_ok:
+                    set_start(i, mode="dead_seed", seed=run_seed, asc=a_run)
+                    e.reset(run_seed, a_run)
                 is_dead_seed[i] = True
                 ep_seed[i] = int(run_seed)
                 run_meta[i] = None   # don't bias snapshot bank with dead-seed runs
@@ -658,16 +699,7 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                     ban_salt[i], banned_cids[i] = _sample_bans()
             else:
                 if not is_eval[i] and run_group_size > 1:
-                    if run_q:
-                        run_seed, a_run, bs_, bc_, run_ids[i] = run_q.popleft()
-                    else:
-                        a_run = int(rng.choice(len(asc_probs), p=asc_probs / asc_probs.sum()))
-                        run_seed = int(seed_base + rng.integers(0, 2**40))
-                        bs_, bc_ = _sample_bans()
-                        gid = ("main", wid, os.getpid(), next(serial))
-                        run_ids[i] = (gid,0)
-                        for lane in range(1,run_group_size):
-                            run_q.append((run_seed, a_run, bs_, bc_, (gid,lane)))
+                    run_seed, a_run, bs_, bc_, run_ids[i] = run_q.popleft()
                     set_start(i, mode="run", seed=run_seed, asc=a_run)
                     e.reset(run_seed, a_run)
                     ep_seed[i] = int(run_seed)
@@ -676,7 +708,7 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                 else:
                     probs = eval_probs if is_eval[i] else asc_probs
                     a_run = int(rng.choice(len(probs), p=probs / probs.sum()))
-                    run_seed = int(seed_base + rng.integers(0, 2**40))
+                    run_seed = int(seed_base + rng.integers(0, 2**62))
                     set_start(i, mode="run", seed=run_seed, asc=a_run)
                     e.reset(run_seed, a_run)
                     ep_seed[i] = int(run_seed)
@@ -759,11 +791,20 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                 for rid in [k for k in rdata if k not in live]:
                     del rdata[rid]
                 continue
+            if cmd == "start_wave":
+                for i in range(len(envs)):
+                    assert buf.arr["version"][lo+i] == -1
+                    reset(i)
+                pipe.send(("ready", wid))
+                continue
             if cmd == "step":
                 finished = []
                 sil_events = []
                 for i, e in enumerate(envs):
                     j = lo + i
+                    if cfg.get("single_wave", False) and buf.arr["version"][j] == -1:
+                        rew[j]=done[j]=0
+                        continue
                     a = int(act[j])
                     if e.done():
                         # never step a finished env (would read as an illegal action): start the next episode;
@@ -810,8 +851,15 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                     won = bool(e.won())
                     err = bool(info["error"])
                     is_practice = bool(info["practice"])
-                    run_like = (not is_practice) or info.get("practice_kind", 0) == 4   # rest-of-run = full run
                     pv = prev[i]
+                    if (run_meta[i] is not None and not term and info["in_battle"]
+                            and (not pv["in_battle"] or info["floor"] != pv["floor"] or info["encounter"] != pv["encounter"])):
+                        battle_entry[i] = (len(hist[i]), len(mk_hist[i]))
+                    if is_fatal_battle[i] and not term and not err:
+                        if any(info[k] > pv[k] for k in ("battles_won", "bosses_won")) or not info["in_battle"]:
+                            term = True
+                            won = True
+                    run_like = ((not is_practice) or info.get("practice_kind", 0) == 4) and not is_fatal_battle[i]
                     # Capture both fights even when the simulator enters fight two inside step().
                     if (is_practice and pv["practice_kind"] == 1 and pv["act"] == 3
                             and pv["ascension"] == 20 and pv["in_battle"] and not err
@@ -824,7 +872,9 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                              if pv["in_battle"] and info.get("max_hp", 0) > 0 and not err else 0.0)
                     aux[j] = (a_win, a_fl, a_dmg)
                     aux_cut[j] = auxiliary_flags(pv, info, run_like, err or (not term and ep[i]["len"] + 1 >= max_steps))
-                    if is_practice and not run_like:
+                    if is_fatal_battle[i]:
+                        r = (shaper.win if won else shaper.loss) if (term and not err) else 0.0
+                    elif is_practice and not run_like:
                         r = practice_reward(info, won) if (term and not err) else 0.0
                         pk = info.get("practice_kind", 0)
                         if pk == 1:
@@ -911,11 +961,24 @@ def worker_main(wid, lo, hi, names, n_total, pipe, cfg, seed):
                             ror_act4=is_ror_act4[i],
                             lethal_target=(int(pv["floor"]), int(pv["encounter"]))
                                 if term and not won and not err and pv["in_battle"] else None,
+                            fatal_entry=(np.asarray(hist[i][:battle_entry[i][0]], dtype=np.uint8),
+                                         tuple(mk_hist[i][:battle_entry[i][1]]))
+                                if (ds_fatal_battle and term and not won and not err and pv["in_battle"]
+                                    and run_meta[i] is not None) else None,
+                            fatal_battle=is_fatal_battle[i],
                             env=j, rloo_ticket=run_ids[i],
                             seed=ep_seed[i],
                             dead_seed=is_dead_seed[i],
                             banned=(ban_salt[i] is not None or bool(banned_cids[i]))))
-                        reset(i)
+                        if not cfg.get("single_wave", False):
+                            reset(i)
+                            continue
+                        # Mark padding only after writing the terminal event.
+                        buf.arr["version"][j]=-1
+                        mask[j].fill(0)
+                        mask[j,0]=1
+                        obs[j].fill(0)
+                        buf.arr["tok_len"][j]=0
                     else:
                         write(i)
                 dbg[0] = 0
@@ -960,10 +1023,18 @@ class WorkerPool:
         self.ds_enabled = bool(ds_cfg.get("enabled", False))
         self.ds_slots = int(ds_cfg.get("slots_per_worker", 0)) if self.ds_enabled else 0
         self.ds_copies = max(1, int(ds_cfg.get("copies", 8)))
+        self.ds_fatal_battle = self.ds_enabled and bool(ds_cfg.get("fatal_battle_only", False))
         self.dead_seed_q = collections.deque(maxlen=max(1, int(ds_cfg.get("max_queue", 64))))
+        self.dead_seed_main_q = collections.deque(maxlen=max(1, int(ds_cfg.get("max_queue", 64))))
+        self._ds_main_seen = collections.deque(maxlen=512)
         self.pending_ds = [[] for _ in range(n_workers)]
         self._ds_cursor = 0
         self.ds_dispatched_seeds = 0
+        self.epoch_id=int(cfg["epoch_id"])
+        self.buf.arr["current"].fill(self.epoch_id)
+        self.tickets=collections.deque()
+        self.dead_tickets=collections.deque()
+        self.serial=0
         self.ds_enqueued_seeds = 0
         self.lock = threading.Lock()
         # shared practice snapshots: workers report new ones + practice results with every step reply; each
@@ -989,8 +1060,26 @@ class WorkerPool:
         p.start()
         self.procs[w], self.pipes[w] = p, parent
 
+    def lease(self, request):
+        _,wants_dead,proposal=request
+        if wants_dead and (self.dead_tickets or self.dead_seed_q or self.dead_seed_main_q):
+            if not self.dead_tickets:
+                item = self.dead_seed_q.popleft() if self.dead_seed_q else self.dead_seed_main_q.popleft()
+                gid=("dead",self.ds_dispatched_seeds)
+                self.ds_dispatched_seeds+=1
+                self.dead_tickets.extend((self.epoch_id,"dead",(*item,(gid,i))) for i in range(self.ds_copies))
+            return self.dead_tickets.popleft()
+        if not self.tickets:
+            gid=("main",self.serial)
+            self.serial+=1
+            self.tickets.extend((self.epoch_id,"main",(*proposal,(gid,i))) for i in range(self.cfg["run_group_size"]))
+        return self.tickets.popleft()
+
     def _expect_ready(self, w):
         msg = self.pipes[w].recv()
+        while msg[0]=="lease":
+            self.pipes[w].send(self.lease(msg))
+            msg=self.pipes[w].recv()
         if msg[0] != "ready":
             raise RuntimeError(f"worker {w} failed to start: {msg}")
 
@@ -1195,9 +1284,12 @@ class WorkerPool:
                             msg = ("error", msg[1] + f" -> {path}")
                         break
                     msg = p.recv()
+                    if msg[0]=="lease":
+                        p.send(self.lease(msg))
+                        continue
                     if isinstance(msg, tuple) and msg[0] == "mk_probe":
                         try:
-                            sc = self.mk_scorer(msg[1], msg[2], msg[3], msg[4], msg[5]) if self.mk_scorer is not None else [0.0] * int(msg[5])
+                            sc = self.mk_scorer(msg[6],msg[1], msg[2], msg[3], msg[4], msg[5]) if self.mk_scorer is not None else [0.0] * int(msg[5])
                         except Exception as _mk_ex:
                             print(f"[mk_probe error w={w}] {_mk_ex}", flush=True)
                             sc = [0.0] * int(msg[5])
@@ -1215,33 +1307,27 @@ class WorkerPool:
                         if episode["boss_fights"]:
                             self.bank.observe_bosses(episode)
                         self.bank.observe_elite(episode)
-                        if (self.ds_enabled and self.ds_slots > 0 and episode.get("eval")
+                        if (self.ds_enabled and self.ds_slots > 0
                                 and not episode.get("won") and not episode.get("error") and not episode.get("truncated")
+                                and not episode.get("practice") and not episode.get("dead_seed")
                                 and episode.get("seed") is not None):
-                            self.dead_seed_q.append((int(episode["seed"]), int(episode["asc"]), episode["lethal_target"]))
-                            self.ds_enqueued_seeds += 1
-                    if self.ds_enabled and self.ds_slots > 0 and self.dead_seed_q:
-                        # One-shot K-way CRN dispatch: pop each dead seed ONCE and send K concurrent copies across
-                        # consecutive workers (each taking up to ds_slots copies so all K launch in lockstep)
-                        per_w = min(self.ds_slots, self.ds_copies)
-                        n_span = min(self.n_workers, max(1, (self.ds_copies + per_w - 1) // per_w))
-                        cap_w = max(2 * self.ds_slots, self.ds_copies)
-                        while self.dead_seed_q:
-                            ws = [(self._ds_cursor + k) % self.n_workers for k in range(n_span)]
-                            if any(len(self.pending_ds[wi]) + per_w > cap_w for wi in ws):
-                                break
-                            ticket = self.dead_seed_q.popleft()
-                            gid = ("dead",self.ds_dispatched_seeds)
-                            rem = self.ds_copies
-                            for wi in ws:
-                                take = min(per_w, rem) if wi != ws[-1] else rem
-                                if take > 0:
-                                    first_lane = self.ds_copies - rem
-                                    self.pending_ds[wi].extend((*ticket,(gid,lane))
-                                        for lane in range(first_lane,first_lane+take))
-                                    rem -= take
-                            self._ds_cursor = (self._ds_cursor + n_span) % self.n_workers
-                            self.ds_dispatched_seeds += 1
+                            if episode.get("eval"):
+                                if self.ds_fatal_battle:
+                                    if episode.get("fatal_entry") is not None:
+                                        self.dead_seed_q.append((int(episode["seed"]), int(episode["asc"]),
+                                                                 episode["lethal_target"], episode["fatal_entry"]))
+                                        self.ds_enqueued_seeds += 1
+                                else:
+                                    self.dead_seed_q.append((int(episode["seed"]), int(episode["asc"]),
+                                                             episode["lethal_target"]))
+                                    self.ds_enqueued_seeds += 1
+                            elif self.ds_fatal_battle and episode.get("fatal_entry") is not None:
+                                sd_ = int(episode["seed"])
+                                if sd_ not in self._ds_main_seen:
+                                    self._ds_main_seen.append(sd_)
+                                    self.dead_seed_main_q.append((sd_, int(episode["asc"]),
+                                                                  episode["lethal_target"], episode["fatal_entry"]))
+                                    self.ds_enqueued_seeds += 1
                     if self.bank.elite_focus:
                         ew = self.bank.elite_focus_weights()
                         if ew != self._last_elite_w:

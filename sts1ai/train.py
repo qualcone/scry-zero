@@ -11,6 +11,7 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 import argparse
 import collections
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import math
 import os
@@ -35,6 +36,109 @@ from sts1ai.sil import SILBuffer, imitation_loss
 from sts1ai.episode_groups import Groups, prepare
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def host_conditions(actor, obs_np, mask_np, lay):
+    dc = sc = ec = None
+    if actor.draft_head:
+        r0 = lay["rw_card"]
+        m = mask_np != 0
+        dc = ((obs_np[:, actor.rw_screen] > 0.5)
+              & m[:, r0:r0 + 20].any(1)
+              & (~m[:, lay["rw_gold"]])
+              & (~m[:, lay["rw_relic"]:lay["rw_skip"]].any(1)))
+    if actor.shop_head:
+        sc = obs_np[:, actor.shop_screen] > 0.5
+    if actor.event_head:
+        ec = (obs_np[:, actor.event_screen] > 0.5) & (obs_np[:, actor.event_start + 5] < 0.5)
+    return dc, sc, ec
+
+
+import threading
+_PRE_IDX_TLS = threading.local()
+
+def make_pre_idx(conds, dev, rows=None):
+    """(d_idx, s_idx, e_idx) long index tensors for the rows selected by `conds` (optionally restricted /
+    reordered by `rows`, positions into the batch); None where a head has no rows. Reuses a per-thread
+    pinned host staging buffer to avoid per-step cudaHostAlloc overhead."""
+    use_pin = dev.type == "cuda"
+    buf = getattr(_PRE_IDX_TLS, "buf", None) if use_pin else None
+    out = []
+    for i, c in enumerate(conds):
+        if c is None:
+            out.append(None)
+            continue
+        a = np.flatnonzero(c if rows is None else c[rows])
+        n = a.size
+        if n == 0:
+            out.append(None)
+            continue
+        if use_pin:
+            if buf is None or buf.shape[1] < n:
+                buf = torch.empty((3, max(512, n)), dtype=torch.long, pin_memory=True)
+                _PRE_IDX_TLS.buf = buf
+            slot = buf[i, :n]
+            slot.copy_(torch.from_numpy(a))
+            out.append(slot.to(dev, non_blocking=True))
+        else:
+            out.append(torch.from_numpy(a).to(dev))
+    return tuple(out)
+
+
+def supports_pre_idx(net):
+    from inspect import signature
+    return "pre_idx" in signature(net.forward).parameters
+
+
+def rollout_kwargs(conds, dev, rows=None):
+    return {} if conds is None else {"pre_idx": make_pre_idx(conds, dev, rows)}
+
+
+def foreground_compile(fn):
+    # Keep Dynamo entirely off the prefetch thread, including unseen shapes.
+    # Both callables read the same parameters after load_state_dict.
+    import threading
+    owner = threading.current_thread()
+    compiled = torch.compile(fn, dynamic=True)
+
+    def dispatch(*args, **kwargs):
+        target = compiled if threading.current_thread() is owner else fn
+        return target(*args, **kwargs)
+
+    return dispatch
+
+
+def compile_rollout_parts(net, role, compact_cfg):
+    is_learner = role == "learner"
+    compile_fn = (lambda fn: torch.compile(fn, dynamic=True)) if is_learner else foreground_compile
+
+    def compile_module(module):
+        if is_learner:
+            module.compile(dynamic=True)
+        else:
+            module.forward = foreground_compile(module.forward)
+
+    if compact_cfg and hasattr(net, "_blocks_core") and getattr(net, "loop_n", 0) == 0:
+        if role == "learner":
+            net._compact_blocks = True
+        compile_module(net.obs_mlp)
+        compile_module(net.trunk)
+        if getattr(net, "last_block_modality_ffn", False):
+            net._mod_split_compiled = True
+            net._blocks_pre_mod_run = compile_fn(net._blocks_pre_mod_core)
+            net._last_mod_ffn_run = compile_fn(net._last_mod_ffn_core)
+        else:
+            net._blocks_run = compile_fn(net._blocks_core)
+        # Small mixed-version batches exhausted Dynamo guards for candidate_logits.
+        if is_learner and hasattr(net, "candidate_logits"):
+            net.candidate_logits = compile_fn(net.candidate_logits)
+        tag = "compact+fused" if role == "learner" else "fused"
+        candidate_mode = "compiled" if is_learner else "eager"
+        print(f"[compile] {role}: Plan F ({tag} {len(net.blocks)} blocks, obs_mlp, trunk, candidate_logits={candidate_mode}, dynamic=True)", flush=True)
+    else:
+        for module in (net.obs_mlp, net.trunk, *net.blocks):
+            compile_module(module)
+        print(f"[compile] {role}: obs_mlp, trunk, {len(net.blocks)} blocks (dynamic=True)", flush=True)
 
 
 def load_config(path):
@@ -262,6 +366,25 @@ def practice_boss_mix(runs, mc: dict, base_w: dict | None = None):
     return round(frac, 3), act_w
 
 
+def macro_entropy_coef(pc, step, start):
+    initial = float(pc["ent_macro"])
+    schedule = pc.get("ent_macro_anneal")
+    if not schedule:
+        return initial
+    t = min(1., max(0., (step - start) / int(schedule["steps"])))
+    return initial + (float(schedule["to"]) - initial) * t
+
+
+def sil_offsets(start, steps, mb, interval):
+    # Global boundaries preserve fractional batches across checkpoints.
+    if interval == 0:
+        return {0}
+    if interval < mb:
+        raise ValueError("sil_interval_steps must be >= minibatch or zero")
+    return {((end - start - 1) // mb) * mb
+            for end in range((start // interval + 1) * interval, start + steps + 1, interval)}
+
+
 def boss_anneal_reward(win_rate: float, ba: dict, high: float) -> float:
     """Boss reward from the boss win rate of full runs: high at <= win_lo, low at >= win_hi, linear in between."""
     lo_r = float(ba.get("low", ba.get("to", 0.15)))
@@ -322,6 +445,57 @@ def boss_transfer_rates(boss, win, schedule, elapsed):
     return new, win + sum(boss[a] - new[a] for a in (1, 2, 3, 3)), t
 
 
+
+class ObsStager:
+    """Bounded lookahead. The learner consumes rows in the original sorted order."""
+    def __init__(self, capacity, width, dev):
+        self.dev = dev
+        self.copy = torch.cuda.Stream(device=dev)
+        self.host = torch.empty((2, capacity, width), dtype=torch.float16, pin_memory=True)
+        with torch.cuda.stream(self.copy):
+            # Separate tensors prevent the next DMA from bumping the version
+            # counter of an input saved for the current autograd graph.
+            self.gpu = [torch.empty_like(h, device=dev) for h in self.host]
+        self.free = [None, None]
+        self.sent = [None, None]
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="obs-copy")
+
+    def _stage(self, source, rows, slot):
+        # DMA may still be reading this pinned slot. GPU reuse additionally
+        # waits for the previous backward pass on the learner stream.
+        if self.sent[slot] is not None:
+            self.sent[slot].synchronize()
+        host = self.host[slot, :len(rows)]
+        torch.index_select(source, 0, rows, out=host)
+        with torch.cuda.device(self.dev), torch.cuda.stream(self.copy):
+            if self.free[slot] is not None:
+                self.copy.wait_event(self.free[slot])
+            self.gpu[slot][:len(rows)].copy_(host, non_blocking=True)
+            self.sent[slot] = self.copy.record_event()
+
+    def batches(self, source, rows, chunks):
+        current = torch.cuda.current_stream(self.dev)
+        def submit(i):
+            lo, hi = chunks[i]
+            return self.worker.submit(self._stage, source, rows[lo:hi], i % 2)
+        job = submit(0)
+        for i, (lo, hi) in enumerate(chunks):
+            slot = i % 2
+            job.result()
+            current.wait_event(self.sent[slot])
+            if i + 1 < len(chunks):
+                job = submit(i + 1)
+            yield lo, hi, self.gpu[slot][:hi-lo]
+            self.free[slot] = current.record_event()
+
+    def close(self):
+        self.worker.shutdown(wait=True)
+        self.copy.synchronize()
+        for event in self.free:
+            if event is not None:
+                event.synchronize()
+
+
 class Trainer:
     def __init__(self, cfg, fresh=False):
         self.cfg = cfg
@@ -361,6 +535,7 @@ class Trainer:
         self.lr_stage = 0        # ppo.lr_stages reached so far (monotone, saved)
         self.update = 0
         self.global_step = 0
+        self.ent_macro_start = 0
         self.transfer_start = None
         reward_cfg = cfg["env"].get("reward", {})
         self.transfer = reward_cfg.get("boss_transfer")
@@ -505,6 +680,7 @@ class Trainer:
             if not grown_new:
                 self.grow_start = st.get("grow_start")
             self.global_step = st["global_step"]
+            self.ent_macro_start = st.get("ent_macro_start", self.global_step)
             self.transfer_start = st.get("boss_transfer_start")
             self.best_score = st.get("best_score", -1e9)
             self.episodes_total = st.get("episodes_total", 0)
@@ -618,6 +794,7 @@ class Trainer:
             "practice_mix": self.practice_mix, "practice_mix_ver": 2,
             "act_weights_live": self.act_weights_live,
             "temp_combat_live": self.temp_combat_live,
+            "ent_macro_start": self.ent_macro_start if self.cfg["ppo"].get("ent_macro_anneal") else self.global_step,
             "practice_frac_live": self.practice_frac_live,
             "kick_hold_end": self.kick_hold_end,
             "boost_start": self.boost_start,
@@ -696,7 +873,9 @@ class Trainer:
         fa = (self.cfg["env"].get("reward") or {}).get("floor_refund_anneal")
         if not fa:
             return self.floor_refund_base
-        if self.floor_refund_start is None:
+        if fa.get("start_step") is not None:
+            self.floor_refund_start = int(fa["start_step"])
+        elif self.floor_refund_start is None:
             self.floor_refund_start = int(self.global_step)
             print(f"[reward] floor_refund_anneal started at step {self.floor_refund_start/1e6:.2f}M "
                   f"({self.floor_refund_base:.3f} -> {float(fa.get('to', 1.0)):.3f} over "
@@ -898,9 +1077,7 @@ class Trainer:
         torch._foreach_lerp_(self._ema_pairs[0], self._ema_pairs[1], 1 - decay)  # one fused op, not ~180
 
     def run(self):
-        """Collection and learning overlap (AlphaDefect-style async actors, 1 version of lag):
-        while the learner trains on buffer k, a collector thread fills buffer k+1 with a copy of the
-        previous weights. PPO's ratio against the stored behaviour log-probs handles the lag."""
+        """One full wave per policy version. The inference replica is refreshed only between waves."""
         import threading
         from torch.utils.tensorboard import SummaryWriter
 
@@ -908,8 +1085,11 @@ class Trainer:
         nw, epw = cfg["workers"], cfg["envs_per_worker"]
         N, T = nw * epw, pc["rollout_steps"]
         dev = self.dev
-        async_collect = bool(pc.get("async_collect", True)) and dev.type == "cuda"
+        async_collect = bool(pc.get("async_collect", False)) and dev.type == "cuda"
+        prefetch_limit = int(pc.get("async_prefetch_segments", 4)) if async_collect else 0
         if async_collect:
+            if prefetch_limit != 0 or pc["max_stale_updates"] != 0:
+                raise ValueError("single version requires zero prefetch and zero stale updates")
             # learner and collector threads share the GIL; the learner runs Python non-stop, so every time the
             # collector blocks (14 worker pipes, GPU syncs) it waits up to one switch interval (default 5 ms)
             # to get the GIL back. A short interval keeps the collector responsive.
@@ -940,7 +1120,9 @@ class Trainer:
         print(f"[reward] hp_coef live: main={self.hp_coef_live:.3f} prac={self.prac_hp_coef_live:.3f} "
               f"boss12={self.prac_hp_boss12_live:.3f} boss3={self.prac_hp_boss3_live:.3f}", flush=True)
         if self.transfer:
-            if self.transfer_start is None:
+            if self.transfer.get("start_step") is not None:
+                self.transfer_start = int(self.transfer["start_step"])
+            elif self.transfer_start is None:
                 self.transfer_start = int(self.global_step)
             rates, win, progress = boss_transfer_rates(self.boss_high, self.win_base, self.transfer,
                                                        self.global_step - self.transfer_start)
@@ -960,7 +1142,8 @@ class Trainer:
             mode_s = "PPO + target battle SIL" if ds_c.get("sil_enabled") else "PPO"
             print(f"[dead_seed] enabled slots/w={ds_c.get('slots_per_worker', 0)} (total {nw * int(ds_c.get('slots_per_worker', 0))}) "
                   f"one-shot copies={ds_c.get('copies', 8)} no_ban={ds_c.get('no_random_ban', True)} mode={mode_s}", flush=True)
-        pool = WorkerPool(nw, epw, cfg["env"], seed=cfg.get("seed", 1) * 1_000_003 + self.update)
+        cfg["env"]["epoch_id"]=self.update
+        pool = WorkerPool(nw, epw, dict(cfg["env"], single_wave=True), seed=cfg.get("seed", 1) * 1_000_003 + self.update)
         pool.hang_dir = os.path.join(self.ckpt.dir, "hangs")   # watchdog timeouts dump start + actions here
         bank_path = os.path.join(self.ckpt.dir, "bank.pkl")
         bank_save_every = float((cfg["env"].get("practice") or {}).get("bank_save_minutes", 5)) * 60
@@ -971,12 +1154,12 @@ class Trainer:
                 print(f"[bank] {bmsg}", flush=True)
         sb = pool.buf.arr
 
-        class Buf:  # one rollout, stored on the GPU in compact dtypes
+        class Buf:  # One segment. Large observations stay on the host.
             def __init__(self):
-                self.obs = torch.zeros((T, N, E.OBS_SIZE), dtype=torch.float16, device=dev)
-                self.tok = torch.zeros((T, N, E.MAX_TOKENS, 3), dtype=torch.int16, device=dev)
-                self.tokf = torch.zeros((T, N, E.MAX_TOKENS, E.TOKEN_FLT), dtype=torch.float16, device=dev)
-                self.mask = torch.zeros((T, N, E.NUM_ACTIONS), dtype=torch.bool, device=dev)
+                self.obs = torch.zeros((T, N, E.OBS_SIZE), dtype=torch.float16, device="cpu")
+                self.tok = torch.zeros((T, N, E.MAX_TOKENS, 3), dtype=torch.int16, device="cpu")
+                self.tokf = torch.zeros((T, N, E.MAX_TOKENS, E.TOKEN_FLT), dtype=torch.float16, device="cpu")
+                self.mask = torch.zeros((T, N, E.NUM_ACTIONS), dtype=torch.bool, device="cpu")
                 self.act = torch.zeros((T, N), dtype=torch.long, device=dev)
                 self.logp = torch.zeros((T, N), dtype=torch.float32, device=dev)      # behaviour (tempered) mu
                 self.logp_old = torch.zeros((T, N), dtype=torch.float32, device=dev)  # untempered actor pi_old
@@ -1018,18 +1201,26 @@ class Trainer:
         sil_buf = SILBuffer(ds_cfg.get("sil_buffer_steps",32768),cfg.get("seed",1)) if sil_enabled else None
         if sil_enabled and min(sil_batch,sil_max_reuses,sil_nll_cap) <= 0:
             raise ValueError("Invalid SIL sampling parameters")
-        train_cols = np.flatnonzero(~eval_np)  # all dead-seed outcomes remain in PPO
+        train_cols = np.flatnonzero(~eval_np)
+        assert async_collect and not pc.get("compile_actor",False)
+        assert len(train_cols)%rg_sz==0 and (n_ds_w*nw)%rg_sz==0
+        assert not cfg["env"]["practice"]["fraction"]
         if rg_sz != int(ds_cfg.get("copies",rg_sz)) or not ds_cfg.get("no_random_ban",True):
             raise ValueError("Use matched K and no per-lane dead-seed bans")
         groups = Groups(rg_sz,pc['max_stale_updates'],pc['target_steps_per_update'])
-        bufs = [Buf(), Buf()] if async_collect else [Buf()]
+        cur = Buf()
+        overlap_ingest = pc.get("overlap_ingest", True) and dev.type == "cuda"
+        alternate = Buf() if overlap_ingest else None
+        spare = []
+        pending = collections.deque()
         actor = copy.deepcopy(self.net).eval() if async_collect else self.net
         from sts1ai.matchkeep import make_torch_scorer
-        pool.mk_scorer = make_torch_scorer(actor, dev, E.LAYOUT["rw_card"], E.LAYOUT["rw_skip"])
+        mk=make_torch_scorer(actor,dev,E.LAYOUT["rw_card"],E.LAYOUT["rw_skip"])
+        pool.mk_scorer=lambda ver,*args:mk(*args)
         if async_collect:  # (in sync mode the actor IS the learner network: keep its gradients)
             for p in actor.parameters():
                 p.requires_grad_(False)
-        stream = torch.cuda.Stream() if async_collect else None
+        stream = torch.cuda.Stream(device=dev) if async_collect else None
 
         eps = collections.deque(maxlen=cfg.get("stats_window", 1000))       # full runs
         peps = collections.deque(maxlen=cfg.get("stats_window", 1000))      # combat practice fights
@@ -1062,33 +1253,18 @@ class Trainer:
             serial_warmup = 2
             if actor is not self.net and pc.get("compile_actor", False):
                 nets.append(("actor", actor))
+
             for role, net in nets:
-                if compact_cfg and hasattr(net, "_blocks_core") and getattr(net, "loop_n", 0) == 0:
-                    if role == "learner":
-                        net._compact_blocks = True
-                    net.obs_mlp.compile(dynamic=True)
-                    net.trunk.compile(dynamic=True)
-                    if getattr(net, "last_block_modality_ffn", False):
-                        net._mod_split_compiled = True
-                        net._blocks_pre_mod_run = torch.compile(net._blocks_pre_mod_core, dynamic=True)
-                        net._last_mod_ffn_run = torch.compile(net._last_mod_ffn_core, dynamic=True)
-                    else:
-                        net._blocks_run = torch.compile(net._blocks_core, dynamic=True)
-                    if hasattr(net, "candidate_logits"):
-                        net.candidate_logits = torch.compile(net.candidate_logits, dynamic=True)
-                    tag = "compact+fused" if role == "learner" else "fused"
-                    print(f"[compile] {role}: Plan F ({tag} {len(net.blocks)} blocks, obs_mlp, trunk, candidate_logits; dynamic=True)", flush=True)
-                else:
-                    for module in (net.obs_mlp, net.trunk, *net.blocks):
-                        module.compile(dynamic=True)
-                    print(f"[compile] {role}: obs_mlp, trunk, {len(net.blocks)} blocks (dynamic=True)", flush=True)
+                compile_rollout_parts(net, role, compact_cfg)
+            if len(nets) > 1:
+                print("[compile] actor/old_actor foreground only, prefetch eager", flush=True)
         elif compact_cfg and hasattr(self.net, "_blocks_core") and getattr(self.net, "loop_n", 0) == 0:
             self.net._compact_blocks = True
         print(f"mixed precision: {'bf16' if use_bf16 else 'fp16 + grad scaler'}  "
-              f"collection: {'async (overlapped with learning)' if async_collect else 'sync'}", flush=True)
+              f"collection: strict single version, prefetch=0, SIL pool reuses={sil_max_reuses}", flush=True)
 
         vram_total = torch.cuda.get_device_properties(dev).total_memory if dev.type == "cuda" else 0
-        halves = [(0, nw // 2), (nw // 2, nw)] if nw >= 2 else [(0, nw)]
+        halves = [(0, nw)]
 
         def fetch(lo, hi):
             lens_np = sb["tok_len"][lo:hi]
@@ -1103,12 +1279,14 @@ class Trainer:
         roll_budget = int(pc.get("rollout_token_budget", pc.get("token_budget", 160_000)))
         extra_tok = 6 if (cfg.get("model") or {}).get("arch", "v1") == "v2" else 1
 
-        def infer(obs, tok, tokf, mask, ib, lens_np, max_l):
+        host_idx = pc.get("rollout_pre_idx", True) and supports_pre_idx(actor)
+        def infer(obs, tok, tokf, mask, ib, lens_np, max_l, conds=None):
             """actor forward on length buckets: envs sorted on CPU (zero GPU sync), each bucket padded only to
             its own longest member and kept under the token budget; results scattered back to env order"""
             if obs.shape[0] * (max_l + extra_tok) <= roll_budget:
                 # common case: one pass, no sorting
-                lg, vv, ex = actor(obs, tok, tokf, mask, ib, max_len=max_l, return_extra=True)
+                pre = rollout_kwargs(conds, dev)
+                lg, vv, ex = actor(obs, tok, tokf, mask, ib, max_len=max_l, return_extra=True, **pre)
                 return lg, vv, ex.get("aux")
             order_np = np.argsort(lens_np, kind="mergesort")
             lens_list = lens_np[order_np].tolist()
@@ -1120,19 +1298,28 @@ class Trainer:
             for a_, b_ in chunks:
                 j = order[a_:b_]
                 lm = max(1, lens_list[b_ - 1])
-                lg, vv, ex = actor(obs[j], tok[j, :lm], tokf[j, :lm], mask[j], ib[j], max_len=lm, return_extra=True)
+                pre = rollout_kwargs(conds, dev, order_np[a_:b_])
+                lg, vv, ex = actor(obs[j], tok[j, :lm], tokf[j, :lm], mask[j], ib[j], max_len=lm, return_extra=True, **pre)
                 logits[j] = lg.float(); value[j] = vv.float()
                 if use_aux:
                     aux[j] = ex["aux"].float()
             return logits, value, aux
 
         t_macro = float(pc.get("temp_macro", 1.0))
+        t_macro_draft = float(pc.get("temp_macro_draft", t_macro))        # REWARDS / BOSS_RELIC / CARD_SELECT
+        t_macro_route = float(pc.get("temp_macro_route", t_macro))        # Neow + Act 1/2 MAP near-greedy lock
         eps_macro = float(pc.get("explore_macro", 0.0))   # epsilon-uniform mixing on out-of-combat decisions
         eps_boss_relic = float(pc.get("explore_boss_relic", eps_macro))   # higher exploration on Boss Relic screen
         eps_neow = float(pc.get("explore_neow", eps_macro))               # higher exploration on Neow blessing screen
+        print(f"[macro] start={self.ent_macro_start} coef={macro_entropy_coef(pc,self.global_step,self.ent_macro_start)} schedule={pc.get('ent_macro_anneal')} temp={t_macro} draft={t_macro_draft} route={t_macro_route} ent_scale(draft/route)={pc.get('ent_macro_draft_scale',0.4)}/{pc.get('ent_macro_route_scale',0.0)} eps={eps_macro} boss={eps_boss_relic} neow={eps_neow} rare={sorted(self.explorer.types) if self.explorer.enabled else []}", flush=True)
         eps_any = eps_macro > 0 or eps_boss_relic > 0 or eps_neow > 0
         lay_map = {n: s for n, s, _ in self.obs_layout}
-        boss_rel_col = lay_map["screen"] + 3              # ScreenState::BOSS_RELIC_REWARDS
+        scr0 = lay_map["screen"]
+        rw_col = scr0 + 2                                 # ScreenState::REWARDS
+        boss_rel_col = scr0 + 3                           # ScreenState::BOSS_RELIC_REWARDS
+        cs_col = scr0 + 4                                 # ScreenState::CARD_SELECT
+        map_col = scr0 + 5                                # ScreenState::MAP_SCREEN
+        run0 = lay_map["run"]                             # act1=run0+5, act2=run0+6
         neow_col = lay_map["event"] + 5                   # Event::NEOW (only set on EVENT_SCREEN)
 
         rx = self.explorer if self.explorer.enabled else None
@@ -1140,10 +1327,12 @@ class Trainer:
             rx.tau = t_macro   # explore_rare solves its bias for the tempered macro sampling distribution
 
         def collect(b):
+            host = {k: getattr(b, k).numpy() for k in ("obs", "tok", "tokf", "mask")}
             try:
                 t0 = time.time()
                 t_combat = self.temp_combat_live          # snapshot once per rollout (thread-safe with async_collect)
-                temp_on = t_combat != 1.0 or t_macro != 1.0 or eps_any or rx is not None
+                temp_on = t_combat != 1.0 or t_macro != 1.0 or t_macro_draft != 1.0 or t_macro_route != 1.0 or eps_any or rx is not None
+                b.versions=np.empty((T,N),np.int64)
                 b.finished, b.crashed = [], []
                 b.rx = []
                 b.sil_events.clear()
@@ -1154,9 +1343,32 @@ class Trainer:
                     w_lo, w_hi = halves[h_idx]
                     lo, hi = w_lo * epw, w_hi * epw
                     obs, tok, tokf, mask, ib, lens_np, max_l = fetch(lo, hi)
+                    conds = host_conditions(actor, sb["obs"][lo:hi], sb["mask"][lo:hi], E.LAYOUT) if host_idx else None
                     b.tok_len[t_idx, lo:hi] = lens_np
+                    versions=sb["version"][lo:hi].copy()
+                    b.versions[t_idx,lo:hi]=versions
+                    assert ((versions==-1)|(versions==self.update)).all()
                     with torch.autocast(**amp):
-                        logits, value, aux_p = infer(obs, tok, tokf, mask, ib, lens_np, max_l)
+                        if versions.min()==self.update:
+                            logits, value, aux_p = infer(obs, tok, tokf, mask, ib, lens_np, max_l, conds)
+                        else:
+                            logits=torch.zeros((hi-lo,E.NUM_ACTIONS),device=dev)
+                            value=torch.zeros(hi-lo,device=dev)
+                            aux_p=torch.zeros((hi-lo,N_AUX),device=dev) if use_aux else None
+                            rows=np.flatnonzero(versions==self.update)
+                            if len(rows):
+                                idx=torch.from_numpy(rows).to(dev)
+                                lm=max(1,int(lens_np[rows].max()))
+                                pre=rollout_kwargs(conds, dev, rows)
+                                lg,vv,ex=actor(obs[idx],tok[idx,:lm],tokf[idx,:lm],mask[idx],ib[idx],max_len=lm,return_extra=True,**pre)
+                                logits[idx]=lg.float()
+                                value[idx]=vv.float()
+                                if use_aux:aux_p[idx]=ex["aux"].float()
+                    # Snapshot shared rows before send_step lets workers overwrite them.
+                    np.copyto(host["obs"][t_idx, lo:hi], sb["obs"][lo:hi])
+                    np.copyto(host["tok"][t_idx, lo:hi, :max_l], sb["tok"][lo:hi, :max_l])
+                    np.copyto(host["tokf"][t_idx, lo:hi, :max_l], sb["tokf"][lo:hi, :max_l])
+                    np.copyto(host["mask"][t_idx, lo:hi], sb["mask"][lo:hi], casting="unsafe")
                     raw_logits = logits.float()
                     rx_c = None
                     if rx is not None:
@@ -1172,6 +1384,13 @@ class Trainer:
                         # corrects pi_old/mu with a separate truncated importance weight
                         tau = torch.where(ib, logits.new_tensor(t_combat if temp_on else 1.0),
                                           logits.new_tensor(t_macro if temp_on else 1.0))
+                        if t_macro_draft != t_macro:
+                            is_draft = (~ib) & ((obs[:, rw_col] > 0.5) | (obs[:, boss_rel_col] > 0.5) | (obs[:, cs_col] > 0.5))
+                            tau = torch.where(is_draft, logits.new_tensor(t_macro_draft), tau)
+                        is_route_lock = None
+                        if t_macro_route != t_macro:
+                            is_route_lock = (~ib) & ((obs[:, neow_col] > 0.5) | (obs[:, map_col] > 0.5))
+                            tau = torch.where(is_route_lock, logits.new_tensor(t_macro_route), tau)
                         logits = (logits if rx is not None else raw_logits) / tau.unsqueeze(1)
                     if eps_any:
                         # out-of-combat exploration (spirenet: strategic exploration): mu = (1-eps) pi + eps uniform
@@ -1182,6 +1401,8 @@ class Trainer:
                             eps = torch.where((~ib) & (obs[:, boss_rel_col] > 0.5), logits.new_tensor(eps_boss_relic), eps)
                         if eps_any and eps_neow != eps_macro:
                             eps = torch.where((~ib) & (obs[:, neow_col] > 0.5), logits.new_tensor(eps_neow), eps)
+                        if t_macro_route != t_macro and is_route_lock is not None:
+                            eps = torch.where(is_route_lock, logits.new_tensor(0.0), eps)
                         eps = eps.unsqueeze(1)
                         uni = mask.float() / mask.float().sum(1, keepdim=True).clamp(min=1)
                         probs = (1 - eps) * torch.softmax(logits, -1) + eps * uni
@@ -1192,10 +1413,9 @@ class Trainer:
                     ev = eval_t[lo:hi]
                     if n_eval > 0:
                         a = torch.where(ev, raw_logits.argmax(-1), a)   # greedy evaluation envs
-                    b.obs[t_idx, lo:hi] = obs
-                    b.tok[t_idx, lo:hi, :max_l] = tok
-                    b.tokf[t_idx, lo:hi, :max_l] = tokf
-                    b.mask[t_idx, lo:hi] = mask
+                    a_np = a.cpu().numpy()
+                    pool.send_step(a_np, w_lo, w_hi)
+                    in_flight[h_idx] = True
                     b.act[t_idx, lo:hi] = a
                     lp = dist.log_prob(a)
                     b.logp[t_idx, lo:hi] = lp
@@ -1207,7 +1427,6 @@ class Trainer:
                     b.ib[t_idx, lo:hi] = ib
                     if use_aux:
                         b.aux_p[t_idx, lo:hi] = aux_p
-                    a_np = a.cpu().numpy()
                     if rx_c is not None:
                         b.boost[t_idx, lo:hi] = bmat.gather(1, a.unsqueeze(1)).squeeze(1) > 0
                         r_, a_, k_ = rx_c
@@ -1215,8 +1434,6 @@ class Trainer:
                             dec = rx.decided(r_, a_, k_, a_np)
                             if dec.any():
                                 b.rx.append((k_[dec], rx_m.cpu().numpy()[dec], (a_np[r_] == a_)[dec]))
-                    pool.send_step(a_np, w_lo, w_hi)
-                    in_flight[h_idx] = True
 
                 def recv_half(t_idx, h_idx):
                     w_lo, w_hi = halves[h_idx]
@@ -1235,8 +1452,7 @@ class Trainer:
                 with ctx, torch.no_grad():
                     b.tok.zero_()  # padded tail stays 0 while each step only writes [:max_l]
                     try:
-                        # ping-pong across two worker halves: while one half runs GPU inference, the other
-                        # half steps its C++ envs on CPU (exact same trajectories, zero idle gap)
+                        # One full batch. Workers step while we record policy statistics.
                         for h_idx in range(len(halves)):
                             if abort.is_set():
                                 raise RuntimeError("collector aborted")
@@ -1244,24 +1460,19 @@ class Trainer:
                         for t in range(1, T):
                             for h_idx in range(len(halves)):
                                 recv_half(t - 1, h_idx)
+                                if (sb["version"] == -1).all():
+                                    b.versions[t:]=-1
+                                    b.done[t:]=0
+                                    if stream is not None:
+                                        stream.synchronize()
+                                    b.t=time.time()-t0
+                                    b.error=None
+                                    return
                                 if abort.is_set():
                                     raise RuntimeError("collector aborted")
                                 step_infer(t, h_idx)
-                        last_v_np = np.empty(N, dtype=np.float32)
-                        last_aux_np = np.zeros((N, N_AUX), dtype=np.float32)
                         for h_idx in range(len(halves)):
-                            recv_half(T - 1, h_idx)
-                            w_lo, w_hi = halves[h_idx]
-                            lo, hi = w_lo * epw, w_hi * epw
-                            obs, tok, tokf, mask, ib, lens_np, max_l = fetch(lo, hi)
-                            with torch.autocast(**amp):
-                                _, lv, la = infer(obs, tok, tokf, mask, ib, lens_np, max_l)
-                            last_v_np[lo:hi] = lv.float().cpu().numpy()
-                            if use_aux:
-                                last_aux_np[lo:hi] = la.float().cpu().numpy()
-                        b.last_v = last_v_np
-                        if use_aux:
-                            b.last_aux = last_aux_np
+                            recv_half(T - 1,h_idx)
                     finally:
                         for h_idx in range(len(halves)):
                             if in_flight[h_idx]:
@@ -1278,61 +1489,128 @@ class Trainer:
             except BaseException as ex:  # surface collector errors in the main thread
                 b.error = ex
 
+        if stream is not None:
+            stream.wait_stream(torch.cuda.current_stream(dev))
         abort = threading.Event()
         live_th = [None]  # the collector thread that may still be running (joined in finally)
 
-        actor_version = self.update
-        def start_collect(b):
-            # Multiple chunks may use the same lagged asynchronous actor.
-            b.version = actor_version if async_collect else self.update
-            if async_collect:
-                th = threading.Thread(target=collect, args=(b,), daemon=True)
-                th.start()
-                live_th[0] = th
-                return th
-            collect(b)
-            return None
+        # Only the collector writes pending. Do not touch Groups, SIL or the
+        # learner's buffer on this thread. Join before advancing the epoch.
+        pause = threading.Event()
 
-        def finish(th, b):
-            if th is not None:
-                th.join()
-                live_th[0] = None
-            if b.error is not None:
-                raise b.error
+        def prefetch(version):
+            for buf in spare:
+                if pause.is_set() or abort.is_set():
+                    break
+                buf.version = version
+                collect(buf)
+                pending.append(buf)
+                if buf.error is not None or buf.crashed:
+                    break
+
+        def ingest(buf):
+            if buf.error is not None:
+                raise buf.error
+            if buf.crashed:
+                raise RuntimeError(f"RLOO worker restarted: {buf.crashed}")
+            if sil_buf is not None:
+                sil_buf.ingest(buf)
+            groups.ingest(buf, train_cols, use_aux, self.update)
 
         if _GN_DEBUG and hasattr(self.net, "base_head"):
             def _hook(mod, inp, out):
                 if torch.is_grad_enabled():
                     self.net._dbg_hin = inp[0].detach()
             self.net.base_head.register_forward_hook(_hook)
+        # Single FIFO owner for Groups and SIL. A completed collection stream
+        # has already synchronized before handing a buffer to this worker.
+        io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episodes") if overlap_ingest else None
+        staging = None
+        if pc.get("stage_learner_obs", True) and dev.type == "cuda":
+            staging = ObsStager(pc["minibatch"], E.OBS_SIZE, dev)
+        def finish_segment(buf, number, oldslots, queued):
+            nonlocal hits
+            ingest(buf)
+            complete = sum(len(g[2]) == rg_sz for g in groups.ready)
+            if complete >= pc["group_target"] and hits is None:
+                hits = (number, complete, oldslots, queued, round(time.time()-t0,2))
+                print("GATE", self.update, hits, flush=True)
+            return complete
         try:
-            k = 0
-            th = start_collect(bufs[0])
-            finish(th, bufs[0])
             while not self.stop:
-                t0 = time.time()
-                cur = bufs[k]
+                actor.eval()
+                hits=None
+                t0=time.time()
                 all_finished,all_crashed,all_rx = [],[],[]
                 collect_time = 0.
                 segments = 0
+                # The pool has already advanced past these segments. Replay
+                # them in order before looking at live slots or publishing.
+                outstanding = []
+                consumed = len(pending)
+                while pending:
+                    buf = pending.popleft()
+                    if buf.version != self.update - 1 or (buf.versions != buf.version).any():
+                        raise RuntimeError("prefetched trajectory crossed actor versions")
+                    if io is None:
+                        ingest(buf)
+                    else:
+                        outstanding.append(io.submit(ingest, buf))
+                    all_finished.extend(buf.finished)
+                    all_rx.extend(buf.rx)
+                    segments += 1
                 while True:
+                    cur.version = self.update
+                    collect(cur)
+                    for task in outstanding:
+                        task.result()
+                    outstanding.clear()
+                    if cur.error is not None:
+                        raise cur.error
                     segments += 1
                     collect_time += cur.t
+
                     all_finished.extend(cur.finished)
-                    all_crashed.extend(cur.crashed)
                     all_rx.extend(cur.rx)
-                    if sil_buf is not None:
-                        sil_buf.ingest(cur)
-                    groups.ingest(cur,train_cols,use_aux,self.update)
-                    batch = groups.pop(self.update,dev)
-                    if batch is not None:break
+                    oldslots = 0  # no previous policy, inactive rows carry -1
+                    queued = sum(v < self.update for q in (pool.tickets,pool.dead_tickets) for v,_,_ in q)
+                    # A group needs at least one non-eval terminal lane to finish.
+                    # Never speculate past a possible publication boundary.
+                    drained = bool((sb["version"] == -1).all())
+                    if drained:
+                        assert not pool.tickets and not pool.dead_tickets
+                    ready = sum(len(g[2]) == rg_sz for g in groups.ready)
+                    may_publish = drained and ready + sum(
+                        not x.get("eval") and not x.get("practice") for x in cur.finished
+                    ) >= pc["group_target"]
+                    if io is None:
+                        complete = finish_segment(cur, segments, oldslots, queued)
+                    else:
+                        job = io.submit(finish_segment, cur, segments, oldslots, queued)
+                        if may_publish or drained:
+                            complete = job.result()
+                        else:
+                            outstanding.append(job)
+                            cur, alternate = alternate, cur
+                            complete = 0
+                    if drained:
+                        assert not groups.pending and not groups.active
+                        assert complete and not outstanding
+                        print("WAVE",self.update,"fill",round(groups.steps/(segments*T*len(train_cols)),4),
+                              "groups",complete,"eval",sum(bool(x['eval']) for x in all_finished),flush=True)
+                        assert len(all_finished)==N and len({m["env"] for m in all_finished})==N
+                        groups.target=groups.steps
+                        print("PUBLISH",self.update,segments,complete,round(time.time()-t0,2),flush=True)
+                        batch=groups.pop(self.update,dev)
+                        assert batch.age<=1 and not groups.steps
+                        assert batch.age==0
+                        break
                     if (self.stop or (self.stop_at_time and time.time() >= self.stop_at_time)
                             or os.path.exists(os.path.join(self.ckpt.dir,"STOP"))):
                         self.stop = True
                         break
                     if segments >= int(pc.get("max_collect_segments",512)):
                         raise RuntimeError(f"No complete batch after {segments} chunks: {groups.stats}")
-                    finish(start_collect(cur),cur)
                 if self.stop:
                     stop_file = os.path.join(self.ckpt.dir,"STOP")
                     if os.path.isfile(stop_file):
@@ -1369,23 +1647,17 @@ class Trainer:
                             ror4_live = r4
                             pool.set_ror_act4_fraction(r4)
                             print(f"[practice] ror_act4_frac -> {r4:.2f} (a*={self.curr.level})", flush=True)
-                nxt_th = None
-                if async_collect:
-                    actor_version = self.update
-                    actor.load_state_dict(self.net.state_dict())   # collector is idle here
-                    nxt = bufs[1 - k]
-                    # the collector stream must not start before the weight copy and the learner's last reads
-                    # of this buffer (both queued on the default stream) are finished
-                    stream.wait_stream(torch.cuda.current_stream())
-                    nxt_th = start_collect(nxt)
-                    # Avoid concurrent FX tracing during the first forward/backward compilations.
-                    # Keep the same actor weights, collection stream and buffer order.
-                    if serial_warmup:
-                        finish(nxt_th, nxt)
-                        nxt_th = None
-                        serial_warmup -= 1
-                        if not serial_warmup:
-                            print("[compile] resuming overlapped collection next update", flush=True)
+                # All previous-version tickets and slots have drained. While
+                # the learner mutates its own weights, every slot uses actor u.
+                last_update = self.stop_at_update and self.update + 1 >= self.stop_at_update
+                if spare and async_collect and not serial_warmup and not last_update:
+                    pause.clear()
+                    stream.wait_stream(torch.cuda.current_stream(dev))
+                    th = threading.Thread(target=prefetch, args=(self.update,), daemon=True)
+                    th.start()
+                    live_th[0] = th
+                elif serial_warmup:
+                    serial_warmup -= 1
 
                 t_roll = collect_time
                 t_upd0 = time.time()
@@ -1436,7 +1708,9 @@ class Trainer:
                 c2_w = (self.net.cand[2].weight if (c2_boost > 1.0 and hasattr(self.net, "cand")
                         and self.net.cand[2].weight.shape[1] == 128) else None)
                 c2_active = bool(c2_w is not None and c2_w[:, 64:].float().norm().item() < c2_cap)
-                sil_nll_val = None
+                macro_coef = macro_entropy_coef(pc, self.global_step, self.ent_macro_start)
+                sil_nlls = []
+                sil_due = sil_offsets(self.global_step, M_tr, mb, int(ds_cfg.get("sil_interval_steps", 0))) if sil_enabled else set()
                 for epoch in range(pc["epochs"]):
                     perm_cpu = torch.randperm(M_tr, device=dev).cpu().numpy()
                     kls = []
@@ -1458,12 +1732,18 @@ class Trainer:
                             lens_list = sel_len[order].tolist()
                             chunks = bucket_chunks(lens_list, budget, max_chunks=b_max_chunks,
                                                    overhead_tokens=b_oh_tokens, extra_tokens=extra_tok)
-                        idx = torch.from_numpy(tr_idx_np[sel][order]).to(dev, non_blocking=True)
+                        cpu_idx = torch.from_numpy(tr_idx_np[sel][order])
+                        idx = cpu_idx.to(dev, non_blocking=True)
                         for o in self.opts:
                             o.zero_grad(set_to_none=True)
                         acc = torch.zeros(9, device=dev)  # kl, pg, v, clipfrac, ent_c, ent_m, kick_kl, v_mse, aux
                         cnt = torch.zeros(2, device=dev)
-                        for ms, me in chunks:
+                        if staging is not None and not f_obs.is_cuda:
+                            observations = staging.batches(f_obs, cpu_idx, chunks)
+                        else:
+                            observations = ((ms, me, f_obs[idx[ms:me]] if f_obs.is_cuda
+                                             else f_obs[cpu_idx[ms:me]].to(dev)) for ms, me in chunks)
+                        for ms, me, obs_j in observations:
                             j = idx[ms:me]
                             w = j.numel() / n_mb
                             if use_compact:
@@ -1472,7 +1752,6 @@ class Trainer:
                             else:
                                 lm = max(1, lens_list[me - 1])
                                 mv = None
-                            obs_j = f_obs[j]
                             tok_j = f_tok[j, :lm]
                             tokf_j = f_tokf[j, :lm]
                             mask_j = f_mask[j]
@@ -1511,7 +1790,16 @@ class Trainer:
                             pg = -(f_isw[j] * pg_obj).mean()
                             p = logp_all.exp()
                             ent = -(p * logp_all.masked_fill(~mask_j, 0.0)).sum(-1)
-                            ent_coef = torch.where(ibm, torch.full_like(ent, pc["ent_combat"]), torch.full_like(ent, pc["ent_macro"]))
+                            ent_m_coef = torch.full_like(ent, macro_coef)
+                            if t_macro_route != t_macro:
+                                ent_route_scale = float(pc.get("ent_macro_route_scale", 0.0))
+                                is_rt_j = (~ibm) & ((obs_j[:, neow_col] > 0.5) | (obs_j[:, map_col] > 0.5))
+                                ent_m_coef = torch.where(is_rt_j, ent_m_coef * ent_route_scale, ent_m_coef)
+                            if t_macro_draft != t_macro:
+                                ent_draft_scale = float(pc.get("ent_macro_draft_scale", 0.4))
+                                is_dr_j = (~ibm) & ((obs_j[:, rw_col] > 0.5) | (obs_j[:, boss_rel_col] > 0.5) | (obs_j[:, cs_col] > 0.5))
+                                ent_m_coef = torch.where(is_dr_j, ent_m_coef * ent_draft_scale, ent_m_coef)
+                            ent_coef = torch.where(ibm, torch.full_like(ent, pc["ent_combat"]), ent_m_coef)
                             if kpi > 0 and self.kick.get("ent_scale"):
                                 ent_coef = ent_coef * (1.0 - kpi)
                             v_mse = 0.5 * (v.float() - ret_t[j]).pow(2).mean()
@@ -1578,7 +1866,7 @@ class Trainer:
                                 cnt += torch.stack([ibf.sum(), (1 - ibf).sum()])
                         # Once per rollout, accumulate alongside PPO before the shared unscale/clip/step.
                         sil_used = False
-                        if sil_buf is not None and epoch == 0 and s == 0:
+                        if sil_buf is not None and epoch == 0 and s in sil_due:
                             batch_s = sil_buf.sample(sil_batch, dev, sil_max_reuses)
                             if batch_s is not None:
                                 aux_s, nll_s = imitation_loss(self.net, batch_s, amp, sil_nll_cap)
@@ -1622,7 +1910,7 @@ class Trainer:
                             self._ema_update(pc.get("ema", 0.999))
                             if sil_used:
                                 sil_buf.trained(sil_batch,sil_max_reuses)
-                                sil_nll_val = nll_s.item()
+                                sil_nlls.append(nll_s.item())
                         else:
                             stats["nonfinite"].append(1.0)
                         scaler.update()
@@ -1654,6 +1942,24 @@ class Trainer:
                     del f_obs, f_tok, f_tokf, f_mask, f_act, f_logp, f_isw, f_ib, f_len, adv_t, ret_t
                     if use_aux:
                         del aux_t
+                if async_collect:
+                    pause.set()
+                    join_start = time.monotonic()
+                    if live_th[0] is not None:
+                        live_th[0].join()
+                        live_th[0] = None
+                    for buf in pending:
+                        if buf.error is not None:
+                            raise buf.error
+                        if buf.crashed:
+                            raise RuntimeError(f"RLOO prefetch worker restarted: {buf.crashed}")
+                    join_sec = time.monotonic() - join_start
+                    actor.load_state_dict(self.net.state_dict())
+                    stream.wait_stream(torch.cuda.current_stream(dev))
+                    rloo_metrics.update(prefetch_used=consumed, prefetch_new=len(pending),
+                                        prefetch_join_sec=join_sec)
+                    print(f"[overlap] used={consumed} new={len(pending)} "
+                          f"age={rloo_metrics['max_age']} join={join_sec:.3f}s", flush=True)
                 self._check_lr_stage()
                 self._adapt_lr(float(np.mean(stats["kl"])) if stats["kl"] else float("nan"))
                 self.update += 1
@@ -1669,16 +1975,12 @@ class Trainer:
                     self.stop = True
                 self.global_step += M_tr
 
-                if async_collect:
-                    if nxt_th is not None:
-                        finish(nxt_th, nxt)
-                    k = 1 - k
-                    torch.cuda.synchronize()
-                    if vram_total and torch.cuda.memory_reserved() > 0.65 * vram_total:
-                        torch.cuda.empty_cache()  # only flush cross-stream cache when reserved VRAM gets high
-                else:
-                    th = start_collect(bufs[0])
-                    finish(th, bufs[0])
+                pool.epoch_id=self.update
+                sb["current"].fill(self.update)
+                if not self.stop:
+                    for pipe in pool.pipes:pipe.send("start_wave")
+                    for w in range(nw):pool._expect_ready(w)
+                    assert (sb["version"]==self.update).all()
                 dt = time.time() - t0
 
                 # ---- logging ----
@@ -1697,6 +1999,7 @@ class Trainer:
                     writer.add_scalar("train/kl_lr_max", self._kl_lr_params()[1], gs)
                 if self.cfg["ppo"].get("block_boost"):
                     writer.add_scalar("train/block_boost", self._block_boost_now(), gs)
+                writer.add_scalar("train/ent_macro_coef", macro_coef, gs)
                 writer.add_scalar("train/temp_combat", self.temp_combat_live, gs)
                 for k_, v_ in self.eps_now.items():
                     writer.add_scalar(f"train/adam_eps_{k_}", v_, gs)
@@ -1911,8 +2214,13 @@ class Trainer:
                             entry_hp=sil_buf.hp_sum/max(1,sil_buf.wins_committed),
                             entry_deck=sil_buf.deck_sum/max(1,sil_buf.wins_committed)).items():
                         writer.add_scalar("sil/"+key,val,gs)
-                    if sil_nll_val is not None:
-                        writer.add_scalar("sil/nll",sil_nll_val,gs)
+                    writer.add_scalar("sil/batches_due",len(sil_due),gs)
+                    writer.add_scalar("sil/batches_done",len(sil_nlls),gs)
+                    writer.add_scalar("sil/fresh_budget",sil_buf.fresh_budget,gs)
+                    writer.add_scalar("sil/steps_per_million",1e6*sil_batch*len(sil_nlls)/M_tr,gs)
+                    if sil_nlls:
+                        writer.add_scalar("sil/nll",np.mean(sil_nlls),gs)
+                    line += f" sil_batches={len(sil_nlls)}/{len(sil_due)}"
                     line += f" sil={sil_buf.wins_committed}w/{sil_buf.steps_trained}steps"
                 if len(self.net.blocks) > 3 and self.update % 100 == 0:
                     try:
@@ -1957,7 +2265,8 @@ class Trainer:
                                     writer.add_scalar(f"depth/blk{i}_res_ratio", r[0], gs)
                     except Exception as _ex:
                         print(f"[depth] hook diag skipped: {_ex}", flush=True)
-                    if sub_s:
+                    pe = list(peps)
+                    if pe and locals().get("sub_s"):
                         writer.add_scalar("practice/synthetic_win_rate", np.mean([x["won"] for x in sub_s]), gs)
                     writer.add_scalar("practice/fraction", self.practice_frac_live, gs)
                     for a_ in (1, 2, 3):   # rest-of-run practice by start act: clear rate and floor reached
@@ -2029,6 +2338,10 @@ class Trainer:
                     except Exception as ex:
                         print(f"[bank] save failed: {ex}", flush=True)
         finally:
+            if io is not None:
+                io.shutdown(wait=True)
+            if staging is not None:
+                staging.close()
             th = live_th[0]
             if th is not None and th.is_alive():
                 abort.set()            # the collector stops at its next step (one env step, ~ms)

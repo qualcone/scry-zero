@@ -31,8 +31,12 @@ from sts1ai.live.kplan import PlanFollower, plan_run  # noqa: E402
 
 def load_policy(path, device):
     st = CheckpointManager.load(path, "cpu")
-    sts1ai.set_character(st.get("character") or st["config"]["env"].get("character", "ironclad"))
-    sts1ai.set_rest_block(float(st["config"]["env"].get("rest_block_frac", 1.0)))
+    env_cfg = st["config"]["env"]
+    sts1ai.set_character(st.get("character") or env_cfg.get("character", "ironclad"))
+    sts1ai.set_multi_pick(bool(env_cfg.get("multi_pick", False)))
+    sts1ai.set_lethal_hints(bool(env_cfg.get("lethal_hints", False)))
+    sts1ai.set_rest_block(float(env_cfg.get("rest_block_frac", 1.0)))
+    sts1ai.set_potion_swap(bool(env_cfg.get("potion_swap", False)))
     import sts_env
     net = build_model(st["config"].get("model")).to(device).eval()
     load_net(net, st["ema"], st.get("obs_layout"), [tuple(x) for x in sts_env.obs_layout()])
@@ -120,7 +124,7 @@ def main():
     ap.add_argument("--pause", type=float, default=1.0, help="seconds to wait before picking on --pause_screens")
     ap.add_argument("--pause_screens", default="CARD_REWARD,GRID,BOSS_REWARD",
                     help="game screens (comma list) where the pick waits --pause seconds")
-    ap.add_argument("--multi_pick", type=int, default=0, help="Gambling Chip / Purity / Elixir: pick cards one at a time (1; only for models trained with env.multi_pick) or always pick none (0)")
+    ap.add_argument("--multi_pick", type=int, default=-1, help="Gambling Chip / Purity / Elixir: 1 one-at-a-time, 0 always pick none, -1 auto from checkpoint")
     ap.add_argument("--k_at", type=int, default=-1,
                     help="k@N: 1 greedy + (N-1) sampled same-seed rollouts, replay a winning route (-1 = shared settings, default 8)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -130,7 +134,7 @@ def main():
     import sts_env
     assert sts_env.HAS_LIVE, "sts_env was built without the live bridge: run scripts\\build_live.bat"
     char_name = (st.get("character") or st["config"]["env"].get("character", "ironclad")).upper()
-    multi_pick = bool(a.multi_pick)
+    multi_pick = bool(st["config"]["env"].get("multi_pick", False)) if a.multi_pick < 0 else bool(a.multi_pick)
     k_at = clamp_k_at(a.k_at) if a.k_at > 0 else get_k_at(DEFAULT_K_AT)
     print(f"policy {a.ckpt} ({st['global_step'] / 1e6:.1f}M steps) on {dev}", flush=True)
     out = os.path.join(ROOT, "runs", "live")
@@ -139,7 +143,7 @@ def main():
         seed = sts_env.seed_from_text(a.seed.upper()) if a.seed else secrets.randbits(63)
         text = sts_env.seed_text(seed)
         env = sts_env.Env()
-        env.multi_pick = bool(a.multi_pick)
+        env.multi_pick = multi_pick
         resume_now = a.resume and g == 0
         plan = None
         if (not resume_now) and k_at > 1:

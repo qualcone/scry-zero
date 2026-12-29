@@ -25,14 +25,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def encounter_names():
-    # same enum in both simulator trees; the cloud packages only ship sts_lightspeed_sts1ai
-    path = os.path.join(ROOT, "sts_lightspeed", "include", "constants", "MonsterEncounters.h")
-    if not os.path.exists(path):
-        path = os.path.join(ROOT, "sts_lightspeed_sts1ai", "include", "constants", "MonsterEncounters.h")
-    s = open(path, encoding="utf-8", errors="ignore").read()
-    body = re.search(r"enum class MonsterEncounter\b[^{]*\{(.*?)\};", s, re.S).group(1)
-    body = re.sub(r"//.*", "", body)
-    return [x.split("=")[0].strip() for x in body.split(",") if x.strip()]
+    # same enum in both simulator trees; the cloud packages only ship sts_lightspeed_sts1ai,
+    # and a standalone checkout has no simulator source at all -> return [] so death causes fall back to numeric ids
+    for path in (os.path.join(ROOT, "sts_lightspeed", "include", "constants", "MonsterEncounters.h"),
+                 os.path.join(ROOT, "sts_lightspeed_sts1ai", "include", "constants", "MonsterEncounters.h")):
+        if not os.path.exists(path):
+            continue
+        s = open(path, encoding="utf-8", errors="ignore").read()
+        body = re.search(r"enum class MonsterEncounter\b[^{]*\{(.*?)\};", s, re.S).group(1)
+        body = re.sub(r"//.*", "", body)
+        return [x.split("=")[0].strip() for x in body.split(",") if x.strip()]
+    return []
 
 
 def find_ckpt(arg):

@@ -250,7 +250,7 @@ class PolicyNetV2(PolicyNet):
                  rest_head=False, widen_init="zero", mon_halfdead=True, cand_card_ctx=False,
                  cand_fx_ext=False, pair_untgt_mmean=False, map_head=False, draft_head=False, draft_relics=False,
                  loop_n=0, loop_init="copy_last", loop_inject=True, loop_scope="all", attn_gate=False,
-                 cand_unlock=False, neow_head=False, neow_replace=False, draft_replace=False, symmetric_rewards=False, gold_first=False, rw_card_ptr_scale=1.0, time_warp=False, dmg_features=False, stance_ext=False, threat_head=False, te_haste=False, combat_ext=False, cand_potion_ctx=False, depth_grow=None, grown_blocks=(), cand_width=64, cand_h_width=16, last_block_modality_ffn=False, boss_lora_rank=0, boss_lora_shared=False, boss_lora_disabled=False, combo_head=False, attn_head_gate=False, shop_head=False):
+                 cand_unlock=False, neow_head=False, neow_replace=False, draft_replace=False, symmetric_rewards=False, gold_first=False, rw_card_ptr_scale=1.0, time_warp=False, dmg_features=False, stance_ext=False, threat_head=False, te_haste=False, combat_ext=False, cand_potion_ctx=False, depth_grow=None, grown_blocks=(), cand_width=64, cand_h_width=16, last_block_modality_ffn=False, boss_lora_rank=0, boss_lora_shared=False, boss_lora_disabled=False, combo_head=False, attn_head_gate=False, shop_head=False, event_head=False):
         if cand_width not in (64, 128):
             raise ValueError("cand_width must be 64 or 128")
         if cand_h_width not in (16, 32):
@@ -619,6 +619,7 @@ class PolicyNetV2(PolicyNet):
             nn.init.zeros_(self.draft_ext.weight)
         self._init_neow(lay, Th, neow_head, neow_replace)
         self._init_shop(lay, Th, d, shop_head)
+        self._init_event(lay, Th, event_head)
 
     def _init_neow(self, lay, Th, neow_head, neow_replace):
         # Neow head (2026-12-08): the 4 Neow options sat on generic choice slots 0..3 scored by base_head from the
@@ -820,6 +821,89 @@ class PolicyNetV2(PolicyNet):
                             self.shop_h(h_s).float()], -1).unsqueeze(1).expand(b, 15, -1)  # [b,15,61]
         x = torch.cat([opt_ctx, opt_attr, opt_cop, econ, cat_oh, shared], -1)
         return self.shop_mlp(x.to(h_s.dtype)).squeeze(-1).float()                        # [b,15]
+
+    def _init_event(self, lay, Th, event_head):
+        # Event head: scores non-Neow EVENT_SCREEN choices directly from event one-hot + event_numbers
+        # (hp/gold costs, N'loth relics, We Meet Again potion) + deck/run/relic/potion/trunk context,
+        # bypassing the 256-dim global bottleneck. Zero-init output -> bit-identical on load.
+        self.event_head = bool(event_head)
+        if not self.event_head:
+            return
+        self.event_screen = lay["screen"][0] + 1           # ScreenState::EVENT_SCREEN
+        self.event_start, self.event_dim = lay["event"]    # 58 (57 events + eventData)
+        self.evnum_start, self.evnum_dim = lay["event_numbers"]  # 417 (11 scalars + 2*181 relics + 44 pots)
+        self.run_start = lay["run"][0]
+        self.relic_start, self.n_relics = lay["relics"][0], lay["relics"][1]
+        self.pot_start = lay["potions"][0]
+        self.n_potions = (lay["potions"][1] - 1) // 5
+        self.event_n_choice = E.LAYOUT["n_choice"]
+        self.event_id = nn.Linear(self.event_dim, 32)
+        self.event_rel = nn.Linear(self.n_relics, 16, bias=False)
+        self.event_pot = nn.Linear(self.n_potions, 8, bias=False)
+        self.event_owned_rel = nn.Linear(self.n_relics, 16, bias=False)
+        self.event_h = nn.Linear(Th, 16)
+        in_dim = 32 + 11 + 4 + 32 + 8 + 13 + 13 + 16 + 1 + 2 + 16
+        self.event_mlp = nn.Sequential(nn.Linear(in_dim, 64), nn.GELU(), nn.Linear(64, self.event_n_choice))
+        nn.init.zeros_(self.event_mlp[-1].weight)
+        nn.init.zeros_(self.event_mlp[-1].bias)
+
+    def event_logits(self, obs, h, ids, grp, valid, idx):
+        """Sparse bonus [b, n_choice] on choice slots for non-Neow EVENT_SCREEN rows."""
+        o = obs.index_select(0, idx).float()
+        h_s = h.index_select(0, idx)
+        ids_s = ids.index_select(0, idx)
+        grp_s = grp.index_select(0, idx)
+        valid_s = valid.index_select(0, idx)
+
+        ev = o[:, self.event_start:self.event_start + self.event_dim]
+        ev_emb = self.event_id(ev.to(h_s.dtype)).float()
+
+        en = o[:, self.evnum_start:self.evnum_start + self.evnum_dim]
+        nums = en[:, :11]
+        r0 = en[:, 11:11 + self.n_relics]
+        r1 = en[:, 11 + self.n_relics:11 + 2 * self.n_relics]
+        pot = en[:, 11 + 2 * self.n_relics:11 + 2 * self.n_relics + self.n_potions]
+        r0_e = self.event_rel(r0.to(h_s.dtype)).float()
+        r1_e = self.event_rel(r1.to(h_s.dtype)).float()
+        pot_e = self.event_pot(pot.to(h_s.dtype)).float()
+
+        r = o[:, self.run_start:self.run_start + 13]
+        hp_50 = (r[:, 0:1] * 2.0).clamp(min=0.05)
+        gold_100 = (r[:, 3:4] * 3.0).clamp(min=0.05)
+        ratios = torch.cat([
+            (nums[:, 0:3] / hp_50).clamp(-3.0, 3.0),
+            (nums[:, 9:10] / gold_100).clamp(-3.0, 3.0),
+        ], -1)
+
+        deck_m = valid_s & (grp_s == G["deck"])
+        deck_mf = deck_m.float()
+        deck_sz = deck_mf.sum(1, keepdim=True)
+        d_attr = self.card_attr[ids_s].float()
+        type_cnt = (d_attr[..., :6] * deck_mf.unsqueeze(-1)).sum(1) / 15.0
+        raw_cost = (d_attr[..., 18] * 3.0).round()
+        is_x = d_attr[..., 19] > 0.5
+        playable_c = deck_m & (~is_x) & (d_attr[..., :3].sum(-1) > 0.5)
+        cost_hist = torch.stack([
+            (playable_c & (raw_cost == 0)).float().sum(1) / 15.0,
+            (playable_c & (raw_cost == 1)).float().sum(1) / 15.0,
+            (playable_c & (raw_cost == 2)).float().sum(1) / 15.0,
+            (playable_c & (raw_cost >= 3)).float().sum(1) / 15.0,
+            (deck_m & is_x).float().sum(1) / 5.0,
+        ], -1)
+        upg_frac = ((ids_s & 1).float() * deck_mf).sum(1, keepdim=True) / deck_sz.clamp(min=1.0)
+        deck_f = torch.cat([deck_sz / 30.0, type_cnt, cost_hist, upg_frac], -1)
+
+        owned_rel = o[:, self.relic_start:self.relic_start + self.n_relics]
+        owned_rel_e = self.event_owned_rel(owned_rel.to(h_s.dtype)).float()
+        rel_cnt = (owned_rel.sum(1, keepdim=True) / 20.0).clamp(max=2.0)
+        pot_cap = o[:, self.pot_start:self.pot_start + 1]
+        pot_slots = o[:, self.pot_start + 1:self.pot_start + 1 + 5 * self.n_potions].reshape(o.shape[0], 5, self.n_potions)
+        pot_empty = (pot_cap * 5.0 - pot_slots.sum(-1).clamp(max=1.0).sum(-1, keepdim=True)).clamp(min=0.0) / 5.0
+        pot_info = torch.cat([pot_cap, pot_empty], -1)
+
+        hn = self.event_h(F.layer_norm(h_s.float(), (h_s.shape[-1],)).to(h_s.dtype)).float()
+        x = torch.cat([ev_emb, nums, ratios, r0_e, r1_e, pot_e, r, deck_f, owned_rel_e, rel_cnt, pot_info, hn], -1)
+        return self.event_mlp(x.to(h_s.dtype)).float()
 
     def draft_logits(self, obs, h, ids, grp, valid, cctx, lut, idx):
         """Sparse bonus [b, 21] on rw_card[0..19] and rw_skip (index 20) for precomputed pure card-reward rows `idx`."""
@@ -1069,7 +1153,7 @@ class PolicyNetV2(PolicyNet):
     def _last_mod_ffn_run(self, xg, xm, xc):
         return self._last_mod_ffn_core(xg, xm, xc)
 
-    def forward(self, obs, tok, tokf, mask, in_battle, max_len: int | None = None, return_extra: bool = False, max_valid: int | None = None):
+    def forward(self, obs, tok, tokf, mask, in_battle, max_len: int | None = None, return_extra: bool = False, max_valid: int | None = None, value_only: bool = False, pre_idx=None):
         B = obs.shape[0]
         dev = obs.device
         valid = tok[..., 0] > 0
@@ -1077,21 +1161,37 @@ class PolicyNetV2(PolicyNet):
             Lmax = max(int(valid.sum(1).max().item()) if valid.any() else 1, 1)
         else:
             Lmax = max(int(max_len), 1)
-        d_idx = None
-        if self.draft_head:
-            r0 = L["rw_card"]
-            on_b = ((obs[:, self.rw_screen] > 0.5)
-                    & mask[:, r0:r0 + 20].any(1)
-                    & (~mask[:, L["rw_gold"]])
-                    & (~mask[:, L["rw_relic"]:L["rw_skip"]].any(1)))
-            di = torch.nonzero(on_b, as_tuple=True)[0]
-            if di.numel() > 0:
-                d_idx = di
-        s_idx = None
-        if self.shop_head:
-            si = torch.nonzero(obs[:, self.shop_screen] > 0.5, as_tuple=True)[0]
-            if si.numel() > 0:
-                s_idx = si
+        # pre_idx: optional host-precomputed ``(d_idx, s_idx, e_idx)`` long row-index tensors (or None) for the sparse
+        # draft/shop/event heads. Computing them on the host removes three device-side ``torch.nonzero`` calls
+        # (each forces a cudaStreamSynchronize to learn its output length) from the hot rollout loop.
+        # Passing None keeps the original device path for callers outside the rollout (evaluate, export, ...).
+        d_idx = s_idx = e_idx = None
+        if not value_only:
+            if pre_idx is not None:
+                d_idx, s_idx, e_idx = pre_idx
+                if not self.draft_head:
+                    d_idx = None
+                if not self.shop_head:
+                    s_idx = None
+                if not self.event_head:
+                    e_idx = None
+            if pre_idx is None and self.draft_head:
+                r0 = L["rw_card"]
+                on_b = ((obs[:, self.rw_screen] > 0.5)
+                        & mask[:, r0:r0 + 20].any(1)
+                        & (~mask[:, L["rw_gold"]])
+                        & (~mask[:, L["rw_relic"]:L["rw_skip"]].any(1)))
+                di = torch.nonzero(on_b, as_tuple=True)[0]
+                if di.numel() > 0:
+                    d_idx = di
+            if pre_idx is None and self.shop_head:
+                si = torch.nonzero(obs[:, self.shop_screen] > 0.5, as_tuple=True)[0]
+                if si.numel() > 0:
+                    s_idx = si
+            if pre_idx is None and self.event_head:
+                ei = torch.nonzero((obs[:, self.event_screen] > 0.5) & (obs[:, self.event_start + 5] < 0.5), as_tuple=True)[0]
+                if ei.numel() > 0:
+                    e_idx = ei
         tok, tokf, valid = tok[:, :Lmax], tokf[:, :Lmax], valid[:, :Lmax]
         ids = tok[..., 0].long()
         grp = tok[..., 1].long()
@@ -1202,6 +1302,21 @@ class PolicyNetV2(PolicyNet):
             h = self.trunk(t_in)
         if boss_m is not None:
             h = h + self.boss_lora_trunk(h, boss_m[0], boss_m[1])
+        if value_only:
+            extra = {}
+            if self.value_bins > 0:
+                vl = torch.where(in_battle.unsqueeze(-1), self.v_combat(h).float(), self.v_macro(h).float())
+                value = torch.softmax(vl, -1) @ self.v_centers
+                extra["v_logits"] = vl
+            else:
+                vc = self.v_combat(h).squeeze(-1).float()
+                vm = self.v_macro(h).squeeze(-1).float()
+                value = torch.where(in_battle, vc, vm)
+            if not return_extra:
+                return None, value
+            if self.aux_heads > 0:
+                extra["aux"] = self.aux(h).float()
+            return None, value, extra
         logits = self.base_head(h)
         if self.symmetric_rewards:
             r = L["rw_card"]
@@ -1304,13 +1419,20 @@ class PolicyNetV2(PolicyNet):
             sc0 = L["shop_card"]
             row_s = F.pad(s_val, (sc0, logits.shape[1] - sc0 - 15))
             logits = logits.index_add(0, s_idx, row_s)
+        if e_idx is not None:
+            e_val = self.event_logits(obs, h, ids, grp, valid, e_idx)
+            c0 = L["choice"]
+            row_e = F.pad(e_val, (c0, logits.shape[1] - c0 - self.event_n_choice))
+            logits = logits.index_add(0, e_idx, row_e)
         eff_mask = mask
         if self.gold_first and hasattr(self, "rw_screen"):
+            # Branchless: the old `if _blk.any()` read a device scalar back to the host (one more sync per step).
+            # Always clone the [B, NUM_ACTIONS] bool mask (a few dozen KB) and clear the blocked card slice
+            # row-wise; identical result when no row is blocked.
             _r0, _rg = L["rw_card"], L["rw_gold"]
             _blk = (obs[:, self.rw_screen] > 0.5) & mask[:, _rg] & mask[:, _r0:_r0 + 20].any(1)
-            if _blk.any():
-                eff_mask = mask.clone()
-                eff_mask[_blk, _r0:_r0 + 20] = False
+            eff_mask = mask.clone()
+            eff_mask[:, _r0:_r0 + 20] &= ~_blk.unsqueeze(1)
         logits = torch.cat([logits[:, :K] + cb, logits[:, K:self.end_idx], (logits[:, self.end_idx] + eb).unsqueeze(1),
                             logits[:, self.end_idx + 1:]], 1).masked_fill(~eff_mask, -1e9)
         extra = {}
@@ -1332,7 +1454,7 @@ class PolicyNetV2(PolicyNet):
 def widen_groups(net):
     """Hidden spaces of PolicyNetV2 that can be widened: (producer Linear, [consumer Linears]), in forward order."""
     names = {n for n, m in net.named_modules() if isinstance(m, nn.Linear)}
-    heads = ["base_head", "v_combat.0", "v_macro.0", "aux.0", "cand_h", "rest_h", "map_h", "draft_h", "shop_h"]
+    heads = ["base_head", "v_combat.0", "v_macro.0", "aux.0", "cand_h", "rest_h", "map_h", "draft_h", "shop_h", "event_h"]
     g = [("obs_mlp.0", ["obs_mlp.2"]),
          ("obs_mlp.2", ["obs_mlp.4", "obs_skip", "obs_skip_ptr"]),
          ("trunk.0", ["trunk.2"]),
