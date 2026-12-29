@@ -43,14 +43,20 @@ def make_lane_credit(parts, c, prefix_zero_macro):
     return out, z, len(m_idx) - z
 
 
-def mix(gae, values, battle, credit, alpha):
+def mix(gae, values, battle, credit, alpha, fatal=None):
     target = gae + values
     adv = gae.copy()
-    for mask in (battle, ~battle):
+    normal = ~fatal if fatal is not None else np.ones_like(battle, dtype=bool)
+    for mask in (battle & normal, (~battle) & normal):
         if mask.sum() > 1:
             a = gae[mask]
             adv[mask] = (a - a.mean()) / (a.std() + 1e-8)
-    adv[~battle] += alpha * credit[~battle]
+    m_norm = (~battle) & normal
+    adv[m_norm] += alpha * credit[m_norm]
+    if fatal is not None and fatal.any():
+        # Fatal-battle single-fight replays use pure within-group 8-lane RLOO advantage
+        # so they never suffer from full-run Critic value scale mismatch (e.g. 5.2 - 9.0 < 0).
+        adv[fatal] = credit[fatal]
     return adv, target
 
 
@@ -84,7 +90,7 @@ class Groups:
         invalid = meta['error'] or meta['truncated'] or meta['len'] != sum(len(x['act']) for x in parts)
         if meta['practice']:
             if not invalid and u - start <= self.age:
-                self.ready.append((start, meta['len'], [(parts, np.zeros(meta['len'], dtype=np.float32))]))
+                self.ready.append((start, meta['len'], [(parts, np.zeros(meta['len'], dtype=np.float32), False)]))
                 self.steps += meta['len']
             return
         gid, lane = meta['rloo_ticket']
@@ -95,7 +101,7 @@ class Groups:
         self.pending[gid] = (first, lanes)
         if lane in lanes:
             raise RuntimeError("duplicate group lane")
-        key = (meta['seed'], meta['asc'], meta['dead_seed'])
+        key = (meta['seed'], meta['asc'], meta['dead_seed'], bool(meta.get('fatal_battle', False)))
         lanes[lane] = (key, meta['won'], None if invalid else parts)
         if len(lanes) != self.k:
             return
@@ -110,14 +116,19 @@ class Groups:
         ordered = [lanes[i] for i in range(self.k)]
         credit = relative([v[1] for v in ordered])
         has_mix = bool(np.any(credit))
-        pref = shared_prefix_len([v[2] for v in ordered]) if has_mix else 0
+        is_fatal = key[3]
+        pref = 0 if is_fatal else (shared_prefix_len([v[2] for v in ordered]) if has_mix else 0)
         eps = []
         for v, c in zip(ordered, credit):
-            carr, z_cnt, k_cnt = make_lane_credit(v[2], float(c), pref)
-            self.stats['prefix_zeroed_macro'] += z_cnt
-            self.stats['prefix_kept_macro'] += k_cnt
-            eps.append((v[2], carr))
-        count = sum(len(p['act']) for parts, _ in eps for p in parts)
+            if is_fatal:
+                sz = sum(len(p['act']) for p in v[2])
+                carr = np.full(sz, float(c), dtype=np.float32)
+            else:
+                carr, z_cnt, k_cnt = make_lane_credit(v[2], float(c), pref)
+                self.stats['prefix_zeroed_macro'] += z_cnt
+                self.stats['prefix_kept_macro'] += k_cnt
+            eps.append((v[2], carr, is_fatal))
+        count = sum(len(p['act']) for parts, _, _ in eps for p in parts)
         self.ready.append((first, count, eps))
         self.steps += count
         self.stats['groups'] += 1
@@ -142,7 +153,9 @@ class Groups:
         for j in cols:
             lo = 0
             valid = int((b.versions[:,j] >= 0).sum())
-            assert (b.versions[:valid,j] == u).all() and (b.versions[valid:,j] == -1).all()
+            assert (b.versions[:valid, j] >= 0).all() and (b.versions[valid:, j] == -1).all()
+            if self.age == 0:
+                assert (b.versions[:valid, j] == u).all()
             for end in [*(np.flatnonzero(b.done[:valid, j]) + 1), valid]:
                 if end == lo:
                     continue
@@ -166,6 +179,7 @@ class Groups:
             return None
         chunks = []
         credits = []
+        fatals = []
         sizes = []
         age = 0
         count = 0
@@ -174,12 +188,15 @@ class Groups:
             age = max(age, u - ver)
             self.steps -= n
             count += n
-            for parts, c in eps:
+            for item in eps:
+                parts, c = item[0], item[1]
+                is_f = bool(item[2]) if len(item) > 2 else False
                 chunks.extend(parts)
                 sz = sum(len(z['act']) for z in parts)
                 sizes.append(sz)
                 credits.append(c if isinstance(c, np.ndarray) else np.full(sz, float(c), dtype=np.float32))
-        out = SimpleNamespace(age=age, sizes=sizes, credit=np.concatenate(credits))
+                fatals.append(np.full(sz, is_f, dtype=bool))
+        out = SimpleNamespace(age=age, sizes=sizes, credit=np.concatenate(credits), fatal=np.concatenate(fatals))
         old = sum(len(c["act"]) for c in chunks if c.pop("_ver") != u)
         print("BATCH", u, "old_fraction", old / count, "steps", count, "counts", dict(self.stats), flush=True)
         spill = count > 200000
@@ -286,9 +303,11 @@ def prepare(b, net, amp, pc, compute_advantages, lambda_returns, cut, cut_ch):
     done = pad(b.done)
     gae = compute_advantages(pad(b.rew), done, pad(v), pad(ib), np.zeros(N, np.float32),
         pc['gae_lambda'], pc['gae_lambda_combat'], pc.get('gae_lambda_combat_cross'))[row, col]
-    adv, ret = mix(gae, v, ib, b.credit, float(pc['rloo_alpha_macro']))
+    fatal = getattr(b, 'fatal', None)
+    adv, ret = mix(gae, v, ib, b.credit, float(pc['rloo_alpha_macro']), fatal=fatal)
     b.adv = torch.from_numpy(adv).to(dev)
     b.ret = torch.from_numpy(ret).to(dev)
+    b.fatal_t = torch.from_numpy(fatal).to(dev) if fatal is not None else torch.zeros(n, dtype=torch.bool, device=dev)
     b.macro_changed = int(np.count_nonzero(b.credit[~ib]))
     if has_aux:
         lam = [pc.get('aux_lambda', .99)] * 2 + [pc.get('aux_lambda_dmg', .95)]

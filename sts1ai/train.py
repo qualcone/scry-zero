@@ -1672,6 +1672,7 @@ class Trainer:
                     no_win = torch.from_numpy((batch.aux_cut & NO_RUN_WIN)!=0).to(dev)
                 f_obs,f_tok,f_tokf = batch.obs,batch.tok,batch.tokf
                 f_mask,f_act,f_logp,f_ib = batch.mask,batch.act,batch.logp_old,batch.ib
+                f_fatal = getattr(batch, "fatal_t", torch.zeros_like(f_ib))
                 f_isw = (f_logp-batch.logp).clamp(max=math.log(float(pc.get("is_clip",2.)))).exp()
                 if rx is not None:
                     f_isw = torch.where(batch.boost,f_isw.clamp(min=rx.is_floor),f_isw)
@@ -1802,11 +1803,13 @@ class Trainer:
                             ent_coef = torch.where(ibm, torch.full_like(ent, pc["ent_combat"]), ent_m_coef)
                             if kpi > 0 and self.kick.get("ent_scale"):
                                 ent_coef = ent_coef * (1.0 - kpi)
-                            v_mse = 0.5 * (v.float() - ret_t[j]).pow(2).mean()
+                            vm = (~f_fatal[j]).float()
+                            vn = vm.sum().clamp_min(1.0)
+                            v_mse = (0.5 * (v.float() - ret_t[j]).pow(2) * vm).sum() / vn
                             if use_hl:
                                 # HL-Gauss: cross-entropy against a Gaussian-smeared target over the value bins
                                 tgt = self.net.hl_target(ret_t[j])
-                                v_loss = -(tgt * F.log_softmax(ex["v_logits"], -1)).sum(-1).mean()
+                                v_loss = (-(tgt * F.log_softmax(ex["v_logits"], -1)).sum(-1) * vm).sum() / vn
                                 loss = pg + pc.get("hl_coef", pc["vf_coef"]) * v_loss - (ent_coef * ent).mean()
                             else:
                                 v_loss = v_mse
